@@ -1,0 +1,434 @@
+//! PNG captcha generators using `lin-community/draw2d` and `lin-community/image`.
+
+import draw2d
+import image
+import std.rand
+
+/// Generated distorted alphanumeric text captcha challenge.
+pub struct TextCaptcha {
+	pub imagePng: List[U8]
+	pub token: String
+	pub width: I64
+	pub height: I64
+	pub expiresAt: I64
+}
+
+/// Generated arithmetic math captcha challenge.
+pub struct MathCaptcha {
+	pub imagePng: List[U8]
+	pub token: String
+	pub width: I64
+	pub height: I64
+	pub expiresAt: I64
+}
+
+/// Generated slider puzzle cutout captcha challenge.
+pub struct SliderCaptcha {
+	pub backgroundPng: List[U8]
+	pub piecePng: List[U8]
+	pub targetY: I64
+	pub pieceWidth: I64
+	pub pieceHeight: I64
+	pub width: I64
+	pub height: I64
+	pub tolerancePx: I64
+	pub token: String
+	pub expiresAt: I64
+}
+
+struct XorShift64 {
+	state: U64
+}
+
+def XorShift64 {
+	fun FromEntropy() -> XorShift64 ! CaptchaError {
+		let seed = match rand.U64() {
+			.Ok(v) => if v == 0u64 { 0x9E3779B97F4A7C15u64 } else { v }
+			.Err(e) => return .Err(CaptchaError.New(.RngFailed, e.ToString()))
+		}
+		.Ok(XorShift64{ state: seed })
+	}
+
+	fun NextU64(var self) -> U64 {
+		var x = self.state
+		x = x ^ (x << 13)
+		x = x ^ (x >> 7)
+		x = x ^ (x << 17)
+		self.state = x
+		x
+	}
+
+	fun Range(var self, lo: I64, hiExclusive: I64) -> I64 {
+		if hiExclusive <= lo {
+			return lo
+		}
+		let span = (hiExclusive - lo) as U64
+		lo + (self.NextU64() % span) as I64
+	}
+}
+
+fun CanvasToPng(canvas: draw2d.CanvasRgba) -> List[U8] ! CaptchaError {
+	let w = canvas.Width()
+	let h = canvas.Height()
+	let img = match image.Image.TryNew(w, h) {
+		.Ok(i) => i
+		.Err(e) => return .Err(CaptchaError.New(.EncodeFailed, e))
+	}
+	var y = 0
+	for y < h {
+		var x = 0
+		for x < w {
+			let c = canvas.GetPixel(x, y)
+			let r = draw2d.RgbaToR(c)
+			let g = draw2d.RgbaToG(c)
+			let b = draw2d.RgbaToB(c)
+			let a = draw2d.RgbaToA(c)
+			img.SetPixel(x, y, image.Color.Rgba(r, g, b, a))
+			x += 1
+		}
+		y += 1
+	}
+	match image.EncodePng(img) {
+		.Ok(png) => .Ok(png)
+		.Err(e) => .Err(CaptchaError.New(.EncodeFailed, e))
+	}
+}
+
+fun DrawNoiseBackground(var canvas: draw2d.CanvasRgba, var rng: XorShift64) {
+	let w = canvas.Width()
+	let h = canvas.Height()
+	// Soft light background gradient.
+	var y = 0
+	for y < h {
+		let shade = 236 + y * 16 / (if h > 0 { h } else { 1 })
+		let rowColor = draw2d.Rgb(shade - 4, shade, 248)
+		canvas.FillRect(0, y, w, 1, rowColor)
+		y += 1
+	}
+	// Interference lines.
+	var li = 0
+	for li < 6 {
+		let x0 = rng.Range(0, w)
+		let y0 = rng.Range(0, h)
+		let x1 = rng.Range(0, w)
+		let y1 = rng.Range(0, h)
+		let col = draw2d.Rgb(rng.Range(140, 210), rng.Range(140, 210), rng.Range(140, 210))
+		canvas.DrawLine(x0, y0, x1, y1, col)
+		li += 1
+	}
+	// Scattered speckle dots.
+	var di = 0
+	for di < w * h / 45 {
+		let px = rng.Range(0, w)
+		let py = rng.Range(0, h)
+		let col = draw2d.Rgb(rng.Range(120, 200), rng.Range(120, 200), rng.Range(120, 200))
+		canvas.SetPixel(px, py, col)
+		di += 1
+	}
+}
+
+fun DrawDistortedGlyphs(var canvas: draw2d.CanvasRgba, text: String, scale: I64, var rng: XorShift64) {
+	let n = text.Len()
+	if n == 0 {
+		return
+	}
+	let w = canvas.Width()
+	let h = canvas.Height()
+	let advX = draw2d.FONT_5X7_ADVANCE_X * scale + scale
+	let totalW = n * advX
+	let baseX = if w > totalW { (w - totalW) / 2 } else { 4 }
+	let glyphH = draw2d.FONT_5X7_HEIGHT * scale
+	let baseY = if h > glyphH { (h - glyphH) / 2 } else { 4 }
+
+	var idx = 0
+	for idx < n {
+		let ch = text.ByteAt(idx)
+		let jitterY = rng.Range(-5, 6)
+		let shearDir = if rng.Range(0, 2) == 0 { -1 } else { 1 }
+		let color = draw2d.Rgb(rng.Range(20, 110), rng.Range(25, 110), rng.Range(40, 140))
+		let cx = baseX + idx * advX
+		let cy = baseY + jitterY
+
+		var row = 0
+		for row < draw2d.FONT_5X7_HEIGHT {
+			let shear = row * shearDir / 4
+			var col = 0
+			for col < draw2d.FONT_5X7_WIDTH {
+				if draw2d.Font5x7Pixel(ch, col, row) {
+					let px = cx + col * scale + shear
+					let py = cy + row * scale
+					canvas.FillRect(px, py, scale, scale, color)
+				}
+				col += 1
+			}
+			row += 1
+		}
+		idx += 1
+	}
+}
+
+/// Generates a distorted alphanumeric text captcha PNG and signed `ChallengeToken`.
+pub fun GenerateText(
+	secret: Slice[U8],
+	nowSec: I64,
+	ttlSec: I64,
+	length: I64,
+	width: I64,
+	height: I64,
+) -> TextCaptcha ! CaptchaError {
+	let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	let len = if length < 4 {
+		4
+	} else if length > 8 {
+		8
+	} else {
+		length
+	}
+	let w = if width < 120 { 160 } else { width }
+	let h = if height < 44 { 56 } else { height }
+	var rng = match XorShift64.FromEntropy() {
+		.Ok(r) => r
+		.Err(e) => return .Err(e)
+	}
+
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < len {
+		let idx = rng.Range(0, alphabet.Len())
+		sb.AppendByte(alphabet.ByteAt(idx))
+		i += 1
+	}
+	let code = sb.Build()
+	let tok = match CreateTextToken(secret, code, nowSec, ttlSec) {
+		.Ok(t) => t
+		.Err(e) => return .Err(e)
+	}
+
+	var canvas = draw2d.CanvasRgba.New(w, h)
+	DrawNoiseBackground(var canvas, var rng)
+	let scale = if h >= 56 { 3 } else { 2 }
+	DrawDistortedGlyphs(var canvas, code, scale, var rng)
+	let png = match CanvasToPng(canvas) {
+		.Ok(p) => p
+		.Err(e) => return .Err(e)
+	}
+
+	.Ok(TextCaptcha{
+		imagePng: png
+		token: tok.token
+		width: w
+		height: h
+		expiresAt: tok.expiresAt
+	})
+}
+
+/// Generates an arithmetic math captcha PNG (`a + b = ?`, `a - b = ?`, or `a * b = ?`) and signed token.
+pub fun GenerateMath(
+	secret: Slice[U8],
+	nowSec: I64,
+	ttlSec: I64,
+	width: I64,
+	height: I64,
+) -> MathCaptcha ! CaptchaError {
+	let w = if width < 140 { 180 } else { width }
+	let h = if height < 44 { 56 } else { height }
+	var rng = match XorShift64.FromEntropy() {
+		.Ok(r) => r
+		.Err(e) => return .Err(e)
+	}
+
+	let op = rng.Range(0, 3)
+	var a = 0
+	var b = 0
+	var ans = 0
+	var expr = ""
+	if op == 0 {
+		a = rng.Range(10, 50)
+		b = rng.Range(1, 30)
+		ans = a + b
+		expr = "${a}+${b}=?"
+	} else if op == 1 {
+		a = rng.Range(20, 60)
+		b = rng.Range(1, a)
+		ans = a - b
+		expr = "${a}-${b}=?"
+	} else {
+		a = rng.Range(2, 10)
+		b = rng.Range(2, 10)
+		ans = a * b
+		expr = "${a}*${b}=?"
+	}
+
+	let tok = match CreateMathToken(secret, ans, nowSec, ttlSec) {
+		.Ok(t) => t
+		.Err(e) => return .Err(e)
+	}
+	var canvas = draw2d.CanvasRgba.New(w, h)
+	DrawNoiseBackground(var canvas, var rng)
+	let scale = if h >= 56 { 3 } else { 2 }
+	DrawDistortedGlyphs(var canvas, expr, scale, var rng)
+	let png = match CanvasToPng(canvas) {
+		.Ok(p) => p
+		.Err(e) => return .Err(e)
+	}
+
+	.Ok(MathCaptcha{
+		imagePng: png
+		token: tok.token
+		width: w
+		height: h
+		expiresAt: tok.expiresAt
+	})
+}
+
+/// Returns `true` if `(px, py)` falls inside a jigsaw puzzle piece mask centered in `pieceSize x pieceSize`.
+fun IsInPuzzleMask(px: I64, py: I64, bodySize: I64, knobR: I64) -> Bool {
+	let bodyLeft = 0
+	let bodyTop = knobR
+	let bodyRight = bodySize
+	let bodyBottom = knobR + bodySize
+	// Square base body.
+	if px >= bodyLeft && px < bodyRight && py >= bodyTop && py < bodyBottom {
+		return true
+	}
+	// Top knob semicircle.
+	let topCx = bodySize / 2
+	let topCy = knobR
+	let tdx = px - topCx
+	let tdy = py - topCy
+	if tdx * tdx + tdy * tdy <= knobR * knobR {
+		return true
+	}
+	// Right knob semicircle.
+	let rightCx = bodySize
+	let rightCy = knobR + bodySize / 2
+	let rdx = px - rightCx
+	let rdy = py - rightCy
+	if rdx * rdx + rdy * rdy <= knobR * knobR {
+		return true
+	}
+	false
+}
+
+fun DrawScenicBackground(var canvas: draw2d.CanvasRgba, var rng: XorShift64) {
+	let w = canvas.Width()
+	let h = canvas.Height()
+	let baseR = rng.Range(45, 95)
+	let baseG = rng.Range(85, 140)
+	let baseB = rng.Range(140, 200)
+	var y = 0
+	for y < h {
+		let t = y * 70 / (if h > 0 { h } else { 1 })
+		let col = draw2d.Rgb(baseR + t, baseG + t / 2, baseB - t / 3)
+		canvas.FillRect(0, y, w, 1, col)
+		y += 1
+	}
+	// Layered geometric shapes for strong texture alignment cues.
+	var ci = 0
+	for ci < 10 {
+		let cx = rng.Range(0, w)
+		let cy = rng.Range(0, h)
+		let r = rng.Range(12, 34)
+		let col = draw2d.Rgba(rng.Range(60, 240), rng.Range(80, 240), rng.Range(80, 240), 110)
+		canvas.FillCircle(cx, cy, r, col)
+		ci += 1
+	}
+	var ri = 0
+	for ri < 5 {
+		let x0 = rng.Range(0, w - 20)
+		let y0 = rng.Range(h / 2, h - 10)
+		let rw = rng.Range(24, 60)
+		let rh = rng.Range(16, 40)
+		let col = draw2d.Rgba(rng.Range(40, 180), rng.Range(90, 210), rng.Range(60, 180), 100)
+		canvas.FillRect(x0, y0, rw, rh, col)
+		ri += 1
+	}
+}
+
+/// Generates a slider puzzle cutout captcha (background PNG, notched piece PNG, `targetY`, and signed token).
+pub fun GenerateSlider(
+	secret: Slice[U8],
+	nowSec: I64,
+	ttlSec: I64,
+	width: I64,
+	height: I64,
+	tolerancePx: I64,
+) -> SliderCaptcha ! CaptchaError {
+	let w = if width < 220 { 260 } else { width }
+	let h = if height < 110 { 130 } else { height }
+	let bodySize = 36
+	let knobR = 8
+	let pieceW = bodySize + knobR
+	let pieceH = bodySize + knobR
+	var rng = match XorShift64.FromEntropy() {
+		.Ok(r) => r
+		.Err(e) => return .Err(e)
+	}
+
+	let minX = pieceW + 24
+	let maxX = w - pieceW - 12
+	let targetX = rng.Range(minX, maxX)
+	let minY = 12
+	let maxY = h - pieceH - 12
+	let targetY = rng.Range(minY, maxY)
+
+	var bg = draw2d.CanvasRgba.New(w, h)
+	DrawScenicBackground(var bg, var rng)
+
+	var piece = draw2d.CanvasRgba.NewFilled(pieceW, pieceH, draw2d.COLOR_TRANSPARENT)
+
+	// Extract piece pixels from background and darken/outline the notch on background.
+	var py = 0
+	for py < pieceH {
+		var px = 0
+		for px < pieceW {
+			if IsInPuzzleMask(px, py, bodySize, knobR) {
+				let bgX = targetX + px
+				let bgY = targetY + py
+				let orig = bg.GetPixel(bgX, bgY)
+				let isBorder = !IsInPuzzleMask(px - 1, py, bodySize, knobR) ||
+					!IsInPuzzleMask(px + 1, py, bodySize, knobR) ||
+					!IsInPuzzleMask(px, py - 1, bodySize, knobR) ||
+					!IsInPuzzleMask(px, py + 1, bodySize, knobR)
+				if isBorder {
+					piece.SetPixel(px, py, draw2d.COLOR_WHITE)
+					bg.SetPixel(bgX, bgY, draw2d.Rgba(255, 255, 255, 220))
+				} else {
+					piece.SetPixel(px, py, orig)
+					let r = draw2d.RgbaToR(orig) as I64 / 3
+					let g = draw2d.RgbaToG(orig) as I64 / 3
+					let b = draw2d.RgbaToB(orig) as I64 / 3
+					bg.SetPixel(bgX, bgY, draw2d.Rgb(r, g, b))
+				}
+			}
+			px += 1
+		}
+		py += 1
+	}
+
+	let bgPng = match CanvasToPng(bg) {
+		.Ok(p) => p
+		.Err(e) => return .Err(e)
+	}
+	let piecePng = match CanvasToPng(piece) {
+		.Ok(p) => p
+		.Err(e) => return .Err(e)
+	}
+	let tok = match CreateSliderToken(secret, targetX, tolerancePx, nowSec, ttlSec) {
+		.Ok(t) => t
+		.Err(e) => return .Err(e)
+	}
+
+	.Ok(SliderCaptcha{
+		backgroundPng: bgPng
+		piecePng: piecePng
+		targetY: targetY
+		pieceWidth: pieceW
+		pieceHeight: pieceH
+		width: w
+		height: h
+		tolerancePx: if tolerancePx < 0 { 0 } else { tolerancePx }
+		token: tok.token
+		expiresAt: tok.expiresAt
+	})
+}

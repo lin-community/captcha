@@ -1,0 +1,199 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.encoding
+import std.testing
+
+fun TestSecret() -> List[U8] {
+	bytes.FromStringBytes("super-secret-captcha-hmac-key-32")
+}
+
+fun AssertPngSignature(t: ^testing.Test, png: List[U8], label: String) {
+	t.Assert(png.Len() > 8)
+	let sig = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+	var i = 0
+	for i < 8 {
+		let got = png.Get(i) ?? 0u8
+		let exp = sig.Get(i) ?? 1u8
+		if got != exp {
+			t.Fail("${label}: invalid PNG signature byte at index ${i}")
+			return
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestTextTokenVerifyReplayExpiryAndForgery(t: ^testing.Test) {
+	let secret = TestSecret()
+	var cache = ReplayCache.Default()
+	let now: I64 = 1700000000
+
+	let created = match CreateTextToken(secret.AsSlice(), "Ab7K9", now, 60) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CreateTextToken failed: ${e.ToString()}")
+			return
+		}
+	}
+	let tok = created.token
+
+	// Wrong answer consumes nonce so single-use anti-replay blocks guessing.
+	var wrongCache = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), tok, "WRONG", now + 5, var wrongCache) {
+		.Ok(_) => t.Fail("expected WrongAnswer")
+		.Err(e) => t.Equal(e.kind.Name(), "WrongAnswer")
+	}
+
+	// Valid case-insensitive answer passes once.
+	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 5, var cache) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected valid verify, got ${e.ToString()}")
+	}
+
+	// Replay MUST fail.
+	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 6, var cache) {
+		.Ok(_) => t.Fail("expected ReplayDetected")
+		.Err(e) => t.Equal(e.kind.Name(), "ReplayDetected")
+	}
+
+	// Expired token MUST fail.
+	var expCache = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 61, var expCache) {
+		.Ok(_) => t.Fail("expected Expired")
+		.Err(e) => t.Equal(e.kind.Name(), "Expired")
+	}
+
+	// Forged MAC MUST fail (flip an interior base64url char so padding bits stay canonical).
+	let flipIdx = tok.Len() - 10
+	let flipCh = if tok.ByteAt(flipIdx) == b'A' {
+		"B"
+	} else {
+		"A"
+	}
+	let forged = tok[0..flipIdx] + flipCh + tok[flipIdx + 1..tok.Len()]
+	var forgeCache = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), forged, "ab7k9", now + 5, var forgeCache) {
+		.Ok(_) => t.Fail("expected InvalidSignature")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidSignature")
+	}
+}
+
+@Test
+fun TestMathTokenVerification(t: ^testing.Test) {
+	let secret = TestSecret()
+	var cache = ReplayCache.Default()
+	let now: I64 = 1700000100
+
+	let created = match CreateMathToken(secret.AsSlice(), 42, now, 120) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CreateMathToken failed: ${e.ToString()}")
+			return
+		}
+	}
+	match VerifyMath(secret.AsSlice(), created.token, " 42 ", now + 10, var cache) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected valid math verify, got ${e.ToString()}")
+	}
+	match VerifyMath(secret.AsSlice(), created.token, "42", now + 11, var cache) {
+		.Ok(_) => t.Fail("expected replay failure")
+		.Err(e) => t.Equal(e.kind.Name(), "ReplayDetected")
+	}
+}
+
+@Test
+fun TestSliderToleranceBoundaryAndMasking(t: ^testing.Test) {
+	let secret = TestSecret()
+	let now: I64 = 1700000200
+	let targetX: I64 = 137
+	let tol: I64 = 5
+
+	let created = match CreateSliderToken(secret.AsSlice(), targetX, tol, now, 120) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CreateSliderToken failed: ${e.ToString()}")
+			return
+		}
+	}
+	let tok = created.token
+
+	// Ensure payload does not leak plaintext targetX.
+	let dot1 = 3
+	var dot2 = dot1
+	for dot2 < tok.Len() && tok.ByteAt(dot2) != b'.' {
+		dot2 += 1
+	}
+	let payloadB64 = tok[dot1..dot2]
+	if let .Ok(pBytes) = encoding.Base64UrlDecode(payloadB64) {
+		let pStr = bytes.ToStringBytes(pBytes)
+		t.Assert(!pStr.EndsWith("|137"))
+	} else {
+		t.Fail("expected decodable payload segment")
+	}
+
+	// Exact tolerance boundary passes (|dx| == tol).
+	var c1 = ReplayCache.Default()
+	match VerifySlider(secret.AsSlice(), tok, targetX + tol, now + 2, var c1) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected |dx| == tol to pass, got ${e.ToString()}")
+	}
+	var c2 = ReplayCache.Default()
+	match VerifySlider(secret.AsSlice(), tok, targetX - tol, now + 2, var c2) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected |dx| == -tol to pass, got ${e.ToString()}")
+	}
+
+	// Just outside tolerance fails (|dx| == tol + 1).
+	var c3 = ReplayCache.Default()
+	match VerifySlider(secret.AsSlice(), tok, targetX + tol + 1, now + 2, var c3) {
+		.Ok(_) => t.Fail("expected |dx| > tol to fail")
+		.Err(e) => t.Equal(e.kind.Name(), "WrongAnswer")
+	}
+}
+
+@Test
+fun TestGeneratorsEmitValidPngImages(t: ^testing.Test) {
+	let secret = TestSecret()
+	let now: I64 = 1700000300
+
+	match GenerateText(secret.AsSlice(), now, 300, 5, 160, 56) {
+		.Ok(txt) => {
+			AssertPngSignature(t, txt.imagePng, "text-captcha")
+			t.Assert(txt.token.StartsWith("v1."))
+		}
+		.Err(e) => t.Fail("GenerateText failed: ${e.ToString()}")
+	}
+
+	match GenerateMath(secret.AsSlice(), now, 300, 180, 56) {
+		.Ok(mth) => {
+			AssertPngSignature(t, mth.imagePng, "math-captcha")
+			t.Assert(mth.token.StartsWith("v1."))
+		}
+		.Err(e) => t.Fail("GenerateMath failed: ${e.ToString()}")
+	}
+
+	match GenerateSlider(secret.AsSlice(), now, 300, 260, 130, 5) {
+		.Ok(sld) => {
+			AssertPngSignature(t, sld.backgroundPng, "slider-bg")
+			AssertPngSignature(t, sld.piecePng, "slider-piece")
+			t.Assert(sld.targetY >= 12)
+			t.Assert(sld.token.StartsWith("v1."))
+		}
+		.Err(e) => t.Fail("GenerateSlider failed: ${e.ToString()}")
+	}
+}
+
+@Test
+fun TestReplayCacheBoundedEviction(t: ^testing.Test) {
+	var cache = ReplayCache.New(2)
+	t.Assert(cache.CheckAndMark("nonce-1", 100, 10))
+	t.Assert(cache.CheckAndMark("nonce-2", 100, 10))
+	t.Assert(!cache.CheckAndMark("nonce-1", 100, 10))
+	// Adding 3rd evicts oldest (nonce-1).
+	t.Assert(cache.CheckAndMark("nonce-3", 100, 10))
+	t.Equal(cache.Len(), 2)
+	t.Assert(!cache.Contains("nonce-1", 10))
+	t.Assert(cache.Contains("nonce-2", 10))
+	t.Assert(cache.Contains("nonce-3", 10))
+}

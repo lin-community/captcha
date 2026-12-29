@@ -1,0 +1,31 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import std.testing
+
+@Bench
+fun BenchGenerateTextCaptcha(b: ^testing.Bench) {
+	let secret = bytes.FromStringBytes("bench-secret-captcha-hmac-key-32")
+	b.Iter { =>
+		match GenerateText(secret.AsSlice(), 1700000000, 300, 5, 160, 56) {
+			.Ok(c) => b.Keep(c.imagePng.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchVerifySliderToken(b: ^testing.Bench) {
+	let secret = bytes.FromStringBytes("bench-secret-captcha-hmac-key-32")
+	let tok = match CreateSliderToken(secret.AsSlice(), 137, 5, 1700000000, 300) {
+		.Ok(r) => r.token
+		.Err(_) => ""
+	}
+	b.Iter { =>
+		var cache = ReplayCache.New(4)
+		match VerifySlider(secret.AsSlice(), tok, 140, 1700000010, var cache) {
+			.Ok(_) => b.Keep(1)
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
