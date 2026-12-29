@@ -1,18 +1,45 @@
-//! Stateless HMAC-SHA256 signed challenge tokens and bounded anti-replay cache.
+//! Stateless HMAC-SHA256 signed challenge tokens and thread-safe bounded anti-replay cache.
 
 import bytes
 import std.crypto
 import std.encoding
 import std.rand
+import std.sync
 
 /// Default challenge token time-to-live in seconds.
 pub const DEFAULT_TTL_SECONDS: I64 = 300
 
+/// Maximum permitted challenge token time-to-live in seconds (24 hours).
+pub const MAX_TTL_SECONDS: I64 = 86400
+
 /// Default maximum number of active nonces retained by `ReplayCache`.
 pub const MAX_REPLAY_ENTRIES: I64 = 4096
 
+/// Hard upper bound on `ReplayCache` capacity to prevent unbounded memory allocation.
+pub const MAX_REPLAY_CAPACITY: I64 = 65536
+
 /// Default horizontal tolerance window in pixels for slider puzzle verification.
 pub const DEFAULT_SLIDER_TOLERANCE_PX: I64 = 5
+
+/// Maximum permitted horizontal tolerance window in pixels for slider verification.
+pub const MAX_SLIDER_TOLERANCE_PX: I64 = 50
+
+/// Maximum permitted signed token string length in bytes.
+pub const MAX_TOKEN_BYTES: I64 = 1024
+
+/// Maximum permitted answer length in bytes.
+pub const MAX_ANSWER_BYTES: I64 = 64
+
+/// Maximum permitted slider horizontal offset in pixels.
+pub const MAX_SLIDER_TARGET_X: I64 = 4096
+
+/// Minimum permitted HMAC secret key length in bytes (128 bits).
+pub const MIN_SECRET_BYTES: I64 = 16
+
+/// Maximum permitted HMAC secret key length in bytes.
+pub const MAX_SECRET_BYTES: I64 = 4096
+
+const I64_MAX: I64 = 9223372036854775807
 
 /// Categorizes captcha generation and verification errors.
 pub enum CaptchaErrorKind {
@@ -74,6 +101,50 @@ def CaptchaKind {
 	}
 }
 
+/// Owned HMAC-SHA256 secret key supporting explicit volatile zeroization.
+pub struct SecretKey {
+	bytes: List[U8]
+}
+
+def SecretKey {
+	/// Wraps a copy of `key` after validating length bounds (`16..=4096` bytes).
+	pub fun New(key: Slice[U8]) -> SecretKey ! CaptchaError {
+		try ValidateSecret(key)
+		let copy = List[U8].WithCapacity(key.Len())
+		copy.AppendSlice(key)
+		.Ok(SecretKey{ bytes: copy })
+	}
+
+	/// Generates a fresh 256-bit (32-byte) secret key from OS CSPRNG.
+	pub fun Generate() -> SecretKey ! CaptchaError {
+		let raw = match rand.Bytes(32) {
+			.Ok(b) => b
+			.Err(e) => return .Err(CaptchaError.New(.RngFailed, e.ToString()))
+		}
+		if raw.Len() != 32 {
+			crypto.Zeroize(raw.AsSlice())
+			return .Err(CaptchaError.New(.RngFailed, "OS CSPRNG returned unexpected key length"))
+		}
+		.Ok(SecretKey{ bytes: raw })
+	}
+
+	/// Returns a read-only slice view of the key bytes.
+	pub fun AsSlice(self) -> Slice[U8] {
+		self.bytes.AsSlice()
+	}
+
+	/// Returns the key length in bytes (`0` after `Zeroize()`).
+	pub fun Len(self) -> I64 {
+		self.bytes.Len()
+	}
+
+	/// Volatile-zeroizes the key material and empties the buffer.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.bytes.AsSlice())
+		self.bytes = []
+	}
+}
+
 /// Signed token string and its expiration Unix timestamp.
 pub struct CreatedToken {
 	pub token: String
@@ -95,17 +166,32 @@ struct ReplayEntry {
 	expiresAt: I64
 }
 
-/// Bounded FIFO one-time nonce cache preventing challenge token replay attacks.
-pub struct ReplayCache {
+struct ReplayState {
 	maxEntries: I64
 	entries: List[ReplayEntry]
 }
 
+/// Thread-safe, bounded FIFO one-time nonce cache preventing challenge token replay attacks.
+///
+/// Backed by `std.sync.RwLock`, making copies share the same synchronized cache state across
+/// concurrent goroutines (with single-threaded fallback on `wasm32-wasi`).
+pub struct ReplayCache {
+	state: sync.RwLock[ReplayState] = sync.RwLock[ReplayState].New(ReplayState{ maxEntries: MAX_REPLAY_ENTRIES; entries: [] })
+}
+
 def ReplayCache {
-	/// Creates a replay cache retaining at most `maxEntries` active nonces (clamped to >= 1).
+	/// Creates a replay cache retaining at most `maxEntries` active nonces (clamped to `1..=65536`).
 	pub fun New(maxEntries: I64) -> ReplayCache {
-		let cap = if maxEntries < 1 { 1 } else { maxEntries }
-		ReplayCache{ maxEntries: cap; entries: [] }
+		let cap = if maxEntries < 1 {
+			1
+		} else if maxEntries > MAX_REPLAY_CAPACITY {
+			MAX_REPLAY_CAPACITY
+		} else {
+			maxEntries
+		}
+		ReplayCache{
+			state: sync.RwLock[ReplayState].New(ReplayState{ maxEntries: cap; entries: [] })
+		}
 	}
 
 	/// Creates a replay cache with `MAX_REPLAY_ENTRIES` capacity.
@@ -115,83 +201,130 @@ def ReplayCache {
 
 	/// Returns the number of currently stored entries.
 	pub fun Len(self) -> I64 {
-		self.entries.Len()
+		self.state.WithRead((st: ^ReplayState) => st.entries.Len())
 	}
 
 	/// Removes all entries whose `expiresAt <= nowSec`.
 	pub fun PurgeExpired(var self, nowSec: I64) {
-		let kept: List[ReplayEntry] = []
-		var i = 0
-		for i < self.entries.Len() {
-			if let .Some(entry) = self.entries.Get(i) {
-				if entry.expiresAt > nowSec {
-					kept.Push(entry)
+		self.state.WithWrite((st: ^ReplayState) => {
+			let kept: List[ReplayEntry] = []
+			var i = 0
+			for i < st.entries.Len() {
+				if let .Some(entry) = st.entries.Get(i) {
+					if entry.expiresAt > nowSec {
+						kept.Push(entry)
+					}
 				}
+				i += 1
 			}
-			i += 1
-		}
-		self.entries = kept
+			st.entries = kept
+		})
 	}
 
 	/// Returns `true` if `nonce` is already recorded and unexpired.
 	pub fun Contains(self, nonce: String, nowSec: I64) -> Bool {
-		var i = 0
-		for i < self.entries.Len() {
-			if let .Some(entry) = self.entries.Get(i) {
-				if entry.expiresAt > nowSec && entry.nonce == nonce {
-					return true
+		self.state.WithRead((st: ^ReplayState) => {
+			var i = 0
+			for i < st.entries.Len() {
+				if let .Some(entry) = st.entries.Get(i) {
+					if entry.expiresAt > nowSec && entry.nonce == nonce {
+						return true
+					}
 				}
+				i += 1
 			}
-			i += 1
-		}
-		false
+			false
+		})
 	}
 
 	/// Atomically checks whether `nonce` is unused and records it until `expiresAt`.
-	/// Returns `true` on first use, or `false` if replayed.
+	/// Returns `true` on first use, or `false` if replayed or invalid.
 	pub fun CheckAndMark(var self, nonce: String, expiresAt: I64, nowSec: I64) -> Bool {
-		self.PurgeExpired(nowSec)
-		var i = 0
-		for i < self.entries.Len() {
-			if let .Some(entry) = self.entries.Get(i) {
-				if entry.nonce == nonce {
-					return false
-				}
-			}
-			i += 1
+		if nonce.Len() == 0 || expiresAt <= nowSec {
+			return false
 		}
-		if self.entries.Len() >= self.maxEntries {
-			// Evict the oldest entry (FIFO) to stay strictly bounded.
-			let next: List[ReplayEntry] = []
-			var k = 1
-			for k < self.entries.Len() {
-				if let .Some(e) = self.entries.Get(k) {
-					next.Push(e)
+		self.state.WithWrite((st: ^ReplayState) => {
+			let kept: List[ReplayEntry] = []
+			var i = 0
+			for i < st.entries.Len() {
+				if let .Some(entry) = st.entries.Get(i) {
+					if entry.expiresAt > nowSec {
+						kept.Push(entry)
+					}
 				}
-				k += 1
+				i += 1
 			}
-			self.entries = next
-		}
-		self.entries.Push(ReplayEntry{ nonce: nonce; expiresAt: expiresAt })
-		true
+			st.entries = kept
+
+			i = 0
+			for i < st.entries.Len() {
+				if let .Some(entry) = st.entries.Get(i) {
+					if entry.nonce == nonce {
+						return false
+					}
+				}
+				i += 1
+			}
+			if st.entries.Len() >= st.maxEntries {
+				// Evict the oldest entry (FIFO) to stay strictly bounded.
+				let next = List[ReplayEntry].WithCapacity(st.maxEntries)
+				var k = 1
+				for k < st.entries.Len() {
+					if let .Some(e) = st.entries.Get(k) {
+						next.Push(e)
+					}
+					k += 1
+				}
+				st.entries = next
+			}
+			st.entries.Push(ReplayEntry{ nonce: nonce; expiresAt: expiresAt })
+			true
+		})
 	}
 }
 
-fun TrimAscii(s: String) -> String {
+fun HasControlChars(s: String) -> Bool {
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Trims leading and trailing ASCII space (`0x20`) ONLY — never strips control characters.
+fun TrimSpaces(s: String) -> String {
 	var start = 0
 	var end = s.Len()
-	for start < end && s.ByteAt(start) <= 0x20u8 {
+	for start < end && s.ByteAt(start) == b' ' {
 		start += 1
 	}
-	for end > start && s.ByteAt(end - 1) <= 0x20u8 {
+	for end > start && s.ByteAt(end - 1) == b' ' {
 		end -= 1
 	}
 	s[start..end]
 }
 
+fun HasAnyWhitespace(s: String) -> Bool {
+	var i = 0
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) <= 0x20u8 || s.ByteAt(i) == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Overflow-safe strict decimal `I64` parser (rejects empty, non-digits, and `I64` overflow).
 fun ParseI64Strict(s: String) -> ?I64 {
 	let n = s.Len()
-	if n == 0 {
+	if n == 0 || n > 20 {
 		return .None
 	}
 	var i = 0
@@ -209,7 +342,11 @@ fun ParseI64Strict(s: String) -> ?I64 {
 		if b < b'0' || b > b'9' {
 			return .None
 		}
-		val = val * 10 + (b - b'0') as I64
+		let digit = (b - b'0') as I64
+		if val > (I64_MAX - digit) / 10 {
+			return .None
+		}
+		val = val * 10 + digit
 		i += 1
 	}
 	if neg { .Some(-val) } else { .Some(val) }
@@ -233,12 +370,16 @@ fun SplitChar(s: String, sep: U8) -> List[String] {
 
 fun ComputeTokenMac(secret: Slice[U8], payloadB64: String) -> Array[U8, 32] {
 	let msg = bytes.FromStringBytes("tok:${payloadB64}")
-	crypto.HmacSha256(secret, msg.AsSlice())
+	let mac = crypto.HmacSha256(secret, msg.AsSlice())
+	crypto.Zeroize(msg.AsSlice())
+	mac
 }
 
 fun ComputeAnswerDigest(secret: Slice[U8], nonce: String, normalizedAnswer: String) -> Array[U8, 32] {
 	let msg = bytes.FromStringBytes("ans:${nonce}:${normalizedAnswer}")
-	crypto.HmacSha256(secret, msg.AsSlice())
+	let mac = crypto.HmacSha256(secret, msg.AsSlice())
+	crypto.Zeroize(msg.AsSlice())
+	mac
 }
 
 fun ComputeSliderMask(secret: Slice[U8], nonce: String) -> I64 {
@@ -248,19 +389,52 @@ fun ComputeSliderMask(secret: Slice[U8], nonce: String) -> I64 {
 	let b1 = mac[1] as I64
 	let b2 = mac[2] as I64
 	let b3 = mac[3] as I64
+	crypto.Zeroize(msg.AsSlice())
+	crypto.Zeroize(mac.AsSlice())
 	((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0x7FFFFFFF
 }
 
 fun GenerateNonceHex() -> String ! CaptchaError {
 	match rand.Bytes(16) {
-		.Ok(raw) => .Ok(bytes.HexEncode(raw))
+		.Ok(raw) => {
+			if raw.Len() != 16 {
+				crypto.Zeroize(raw.AsSlice())
+				return .Err(CaptchaError.New(.RngFailed, "OS CSPRNG returned unexpected nonce length"))
+			}
+			let hex = bytes.HexEncode(raw)
+			crypto.Zeroize(raw.AsSlice())
+			.Ok(hex)
+		}
 		.Err(e) => .Err(CaptchaError.New(.RngFailed, e.ToString()))
 	}
 }
 
 fun ValidateSecret(secret: Slice[U8]) -> Unit ! CaptchaError {
-	if secret.Len() < 16 {
+	if secret.Len() < MIN_SECRET_BYTES {
 		return .Err(CaptchaError.New(.InvalidKey, "HMAC secret must be at least 16 bytes"))
+	}
+	if secret.Len() > MAX_SECRET_BYTES {
+		return .Err(CaptchaError.New(.InvalidKey, "HMAC secret exceeds 4096-byte limit"))
+	}
+	.Ok(.())
+}
+
+fun ValidateCreateTimestamps(nowSec: I64, ttlSec: I64) -> I64 ! CaptchaError {
+	if nowSec < 0 {
+		return .Err(CaptchaError.New(.InvalidToken, "nowSec must be non-negative"))
+	}
+	if ttlSec <= 0 || ttlSec > MAX_TTL_SECONDS {
+		return .Err(CaptchaError.New(.InvalidToken, "ttlSec must be within 1..=86400 seconds"))
+	}
+	if nowSec > I64_MAX - ttlSec {
+		return .Err(CaptchaError.New(.InvalidToken, "expiresAt timestamp overflow"))
+	}
+	.Ok(nowSec + ttlSec)
+}
+
+fun ValidateSliderTolerance(tolerancePx: I64) -> Unit ! CaptchaError {
+	if tolerancePx <= 0 || tolerancePx > MAX_SLIDER_TOLERANCE_PX {
+		return .Err(CaptchaError.New(.InvalidToken, "tolerancePx must be within 1..=50 pixels"))
 	}
 	.Ok(.())
 }
@@ -270,6 +444,8 @@ fun SignPayload(secret: Slice[U8], payload: String) -> String {
 	let payloadB64 = encoding.Base64UrlEncode(payloadBytes.AsSlice())
 	let mac = ComputeTokenMac(secret, payloadB64)
 	let macB64 = encoding.Base64UrlEncode(mac.AsSlice())
+	crypto.Zeroize(payloadBytes.AsSlice())
+	crypto.Zeroize(mac.AsSlice())
 	"v1.${payloadB64}.${macB64}"
 }
 
@@ -280,9 +456,15 @@ fun VerifyAndDecodeToken(
 	nowSec: I64,
 	var cache: ReplayCache,
 ) -> ChallengeToken ! CaptchaError {
-	match ValidateSecret(secret) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
+	try ValidateSecret(secret)
+	if nowSec < 0 {
+		return .Err(CaptchaError.New(.InvalidToken, "verification timestamp must be non-negative"))
+	}
+	if token.Len() == 0 || token.Len() > MAX_TOKEN_BYTES {
+		return .Err(CaptchaError.New(.InvalidToken, "token length out of bounds"))
+	}
+	if HasControlChars(token) {
+		return .Err(CaptchaError.New(.InvalidToken, "token contains control characters"))
 	}
 	let segs = SplitChar(token, b'.')
 	if segs.Len() != 3 {
@@ -298,8 +480,15 @@ fun VerifyAndDecodeToken(
 		.Ok(m) => m
 		.Err(_) => return .Err(CaptchaError.New(.InvalidToken, "invalid MAC encoding"))
 	}
+	if providedMac.Len() != 32 {
+		crypto.Zeroize(providedMac.AsSlice())
+		return .Err(CaptchaError.New(.InvalidSignature, "HMAC signature length invalid"))
+	}
 	let expectedMac = ComputeTokenMac(secret, payloadB64)
-	if !crypto.ConstantTimeEq(providedMac.AsSlice(), expectedMac.AsSlice()) {
+	let macOk = crypto.ConstantTimeEq(providedMac.AsSlice(), expectedMac.AsSlice())
+	crypto.Zeroize(providedMac.AsSlice())
+	crypto.Zeroize(expectedMac.AsSlice())
+	if !macOk {
 		return .Err(CaptchaError.New(.InvalidSignature, "HMAC signature mismatch"))
 	}
 	let payloadBytes = match encoding.Base64UrlDecode(payloadB64) {
@@ -307,6 +496,10 @@ fun VerifyAndDecodeToken(
 		.Err(_) => return .Err(CaptchaError.New(.InvalidToken, "invalid payload encoding"))
 	}
 	let payloadStr = bytes.ToStringBytes(payloadBytes)
+	crypto.Zeroize(payloadBytes.AsSlice())
+	if HasControlChars(payloadStr) {
+		return .Err(CaptchaError.New(.InvalidToken, "payload contains control characters"))
+	}
 	let fields = SplitChar(payloadStr, b'|')
 	if fields.Len() != 6 {
 		return .Err(CaptchaError.New(.InvalidToken, "malformed token payload"))
@@ -316,7 +509,7 @@ fun VerifyAndDecodeToken(
 		return .Err(CaptchaError.New(.InvalidToken, "challenge kind mismatch"))
 	}
 	let nonce = fields.Get(1) ?? ""
-	if nonce.Len() < 16 {
+	if nonce.Len() < 16 || nonce.Len() > 64 {
 		return .Err(CaptchaError.New(.InvalidToken, "invalid nonce"))
 	}
 	let issuedAt = match ParseI64Strict(fields.Get(2) ?? "") {
@@ -332,9 +525,34 @@ fun VerifyAndDecodeToken(
 		.None => return .Err(CaptchaError.New(.InvalidToken, "invalid tolerance"))
 	}
 	let digestHex = fields.Get(5) ?? ""
+
+	// Fail-closed timestamp invariants: non-negative, inverted range, TTL cap, future iat, and expiry.
+	if issuedAt < 0 || expiresAt <= issuedAt || expiresAt - issuedAt > MAX_TTL_SECONDS {
+		return .Err(CaptchaError.New(.InvalidToken, "invalid token timestamp range"))
+	}
+	if issuedAt > nowSec {
+		return .Err(CaptchaError.New(.InvalidToken, "challenge token issuedAt is in the future"))
+	}
 	if expiresAt <= nowSec {
 		return .Err(CaptchaError.New(.Expired, "challenge token has expired"))
 	}
+
+	match expectedKind {
+		.Slider => {
+			if tolerancePx <= 0 || tolerancePx > MAX_SLIDER_TOLERANCE_PX {
+				return .Err(CaptchaError.New(.InvalidToken, "slider tolerance out of bounds"))
+			}
+		}
+		_ => {
+			if tolerancePx != 0 {
+				return .Err(CaptchaError.New(.InvalidToken, "non-zero tolerance for non-slider token"))
+			}
+			if digestHex.Len() != 64 {
+				return .Err(CaptchaError.New(.InvalidToken, "invalid answer digest length"))
+			}
+		}
+	}
+
 	if !cache.CheckAndMark(nonce, expiresAt, nowSec) {
 		return .Err(CaptchaError.New(.ReplayDetected, "challenge token was already used"))
 	}
@@ -348,47 +566,34 @@ fun VerifyAndDecodeToken(
 	})
 }
 
-/// Creates a signed stateless token for a text captcha answer (case-insensitive).
+/// Creates a signed stateless token for a text captcha answer (ASCII case-insensitive).
 pub fun CreateTextToken(secret: Slice[U8], answer: String, nowSec: I64, ttlSec: I64) -> CreatedToken ! CaptchaError {
-	match ValidateSecret(secret) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
+	try ValidateSecret(secret)
+	let expiresAt = try ValidateCreateTimestamps(nowSec, ttlSec)
+	if answer.Len() == 0 || answer.Len() > MAX_ANSWER_BYTES || HasControlChars(answer) {
+		return .Err(CaptchaError.New(.InvalidToken, "text answer must be 1..=64 printable bytes"))
 	}
-	let nonce = match GenerateNonceHex() {
-		.Ok(n) => n
-		.Err(e) => return .Err(e)
+	let trimmed = TrimSpaces(answer)
+	if trimmed.Len() == 0 || HasAnyWhitespace(trimmed) {
+		return .Err(CaptchaError.New(.InvalidToken, "text answer must not be empty or contain internal whitespace"))
 	}
-	let ttl = if ttlSec <= 0 {
-		DEFAULT_TTL_SECONDS
-	} else {
-		ttlSec
-	}
-	let expiresAt = nowSec + ttl
-	let norm = bytes.AsciiLower(TrimAscii(answer))
+	let nonce = try GenerateNonceHex()
+	let norm = bytes.AsciiLower(trimmed)
 	let digest = ComputeAnswerDigest(secret, nonce, norm)
 	let digestHex = bytes.HexEncodeSlice(digest.AsSlice())
+	crypto.Zeroize(digest.AsSlice())
 	let payload = "txt|${nonce}|${nowSec}|${expiresAt}|0|${digestHex}"
 	.Ok(CreatedToken{ token: SignPayload(secret, payload); expiresAt: expiresAt })
 }
 
 /// Creates a signed stateless token for an arithmetic math captcha answer.
 pub fun CreateMathToken(secret: Slice[U8], answer: I64, nowSec: I64, ttlSec: I64) -> CreatedToken ! CaptchaError {
-	match ValidateSecret(secret) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
-	}
-	let nonce = match GenerateNonceHex() {
-		.Ok(n) => n
-		.Err(e) => return .Err(e)
-	}
-	let ttl = if ttlSec <= 0 {
-		DEFAULT_TTL_SECONDS
-	} else {
-		ttlSec
-	}
-	let expiresAt = nowSec + ttl
+	try ValidateSecret(secret)
+	let expiresAt = try ValidateCreateTimestamps(nowSec, ttlSec)
+	let nonce = try GenerateNonceHex()
 	let digest = ComputeAnswerDigest(secret, nonce, "${answer}")
 	let digestHex = bytes.HexEncodeSlice(digest.AsSlice())
+	crypto.Zeroize(digest.AsSlice())
 	let payload = "mth|${nonce}|${nowSec}|${expiresAt}|0|${digestHex}"
 	.Ok(CreatedToken{ token: SignPayload(secret, payload); expiresAt: expiresAt })
 }
@@ -402,28 +607,21 @@ pub fun CreateSliderToken(
 	nowSec: I64,
 	ttlSec: I64,
 ) -> CreatedToken ! CaptchaError {
-	match ValidateSecret(secret) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(e)
+	try ValidateSecret(secret)
+	let expiresAt = try ValidateCreateTimestamps(nowSec, ttlSec)
+	try ValidateSliderTolerance(tolerancePx)
+	if targetX < 0 || targetX > MAX_SLIDER_TARGET_X {
+		return .Err(CaptchaError.New(.InvalidToken, "targetX must be within 0..=4096 pixels"))
 	}
-	let nonce = match GenerateNonceHex() {
-		.Ok(n) => n
-		.Err(e) => return .Err(e)
-	}
-	let ttl = if ttlSec <= 0 {
-		DEFAULT_TTL_SECONDS
-	} else {
-		ttlSec
-	}
-	let tol = if tolerancePx < 0 { 0 } else { tolerancePx }
-	let expiresAt = nowSec + ttl
+	let nonce = try GenerateNonceHex()
 	let mask = ComputeSliderMask(secret, nonce)
 	let maskedX = (targetX & 0x7FFFFFFF) ^ mask
-	let payload = "sld|${nonce}|${nowSec}|${expiresAt}|${tol}|${maskedX}"
+	let payload = "sld|${nonce}|${nowSec}|${expiresAt}|${tolerancePx}|${maskedX}"
 	.Ok(CreatedToken{ token: SignPayload(secret, payload); expiresAt: expiresAt })
 }
 
-/// Verifies a text captcha response (ASCII case-insensitive, trimmed) using `ConstantTimeEq` and `ReplayCache`.
+/// Verifies a text captcha response (ASCII case-insensitive, outer spaces trimmed, control chars rejected)
+/// using `ConstantTimeEq` and `ReplayCache`.
 pub fun VerifyText(
 	secret: Slice[U8],
 	token: String,
@@ -431,23 +629,36 @@ pub fun VerifyText(
 	nowSec: I64,
 	var cache: ReplayCache,
 ) -> Unit ! CaptchaError {
-	let decoded = match VerifyAndDecodeToken(secret, token, .Text, nowSec, var cache) {
-		.Ok(d) => d
-		.Err(e) => return .Err(e)
+	let decoded = try VerifyAndDecodeToken(secret, token, .Text, nowSec, var cache)
+	if userAnswer.Len() == 0 || userAnswer.Len() > MAX_ANSWER_BYTES * 2 || HasControlChars(userAnswer) {
+		return .Err(CaptchaError.New(.WrongAnswer, "invalid captcha answer"))
 	}
 	let storedDigest = match bytes.HexDecode(decoded.digestHex) {
 		.Ok(d) => d
 		.Err(_) => return .Err(CaptchaError.New(.InvalidToken, "invalid digest hex"))
 	}
-	let norm = bytes.AsciiLower(TrimAscii(userAnswer))
+	if storedDigest.Len() != 32 {
+		crypto.Zeroize(storedDigest.AsSlice())
+		return .Err(CaptchaError.New(.InvalidToken, "invalid digest length"))
+	}
+	let trimmed = TrimSpaces(userAnswer)
+	if trimmed.Len() == 0 || HasAnyWhitespace(trimmed) {
+		crypto.Zeroize(storedDigest.AsSlice())
+		return .Err(CaptchaError.New(.WrongAnswer, "incorrect captcha answer"))
+	}
+	let norm = bytes.AsciiLower(trimmed)
 	let actualDigest = ComputeAnswerDigest(secret, decoded.nonce, norm)
-	if !crypto.ConstantTimeEq(storedDigest.AsSlice(), actualDigest.AsSlice()) {
+	let ok = crypto.ConstantTimeEq(storedDigest.AsSlice(), actualDigest.AsSlice())
+	crypto.Zeroize(storedDigest.AsSlice())
+	crypto.Zeroize(actualDigest.AsSlice())
+	if !ok {
 		return .Err(CaptchaError.New(.WrongAnswer, "incorrect captcha answer"))
 	}
 	.Ok(.())
 }
 
-/// Verifies an arithmetic math captcha response using `ConstantTimeEq` and `ReplayCache`.
+/// Verifies an arithmetic math captcha response (strict integer, outer spaces trimmed, control chars rejected)
+/// using `ConstantTimeEq` and `ReplayCache`.
 pub fun VerifyMath(
 	secret: Slice[U8],
 	token: String,
@@ -455,20 +666,30 @@ pub fun VerifyMath(
 	nowSec: I64,
 	var cache: ReplayCache,
 ) -> Unit ! CaptchaError {
-	let decoded = match VerifyAndDecodeToken(secret, token, .Math, nowSec, var cache) {
-		.Ok(d) => d
-		.Err(e) => return .Err(e)
+	let decoded = try VerifyAndDecodeToken(secret, token, .Math, nowSec, var cache)
+	if userAnswer.Len() == 0 || userAnswer.Len() > 32 || HasControlChars(userAnswer) {
+		return .Err(CaptchaError.New(.WrongAnswer, "math answer must be a valid integer"))
 	}
 	let storedDigest = match bytes.HexDecode(decoded.digestHex) {
 		.Ok(d) => d
 		.Err(_) => return .Err(CaptchaError.New(.InvalidToken, "invalid digest hex"))
 	}
-	let parsed = match ParseI64Strict(TrimAscii(userAnswer)) {
+	if storedDigest.Len() != 32 {
+		crypto.Zeroize(storedDigest.AsSlice())
+		return .Err(CaptchaError.New(.InvalidToken, "invalid digest length"))
+	}
+	let parsed = match ParseI64Strict(TrimSpaces(userAnswer)) {
 		.Some(v) => "${v}"
-		.None => return .Err(CaptchaError.New(.WrongAnswer, "math answer must be an integer"))
+		.None => {
+			crypto.Zeroize(storedDigest.AsSlice())
+			return .Err(CaptchaError.New(.WrongAnswer, "math answer must be an integer"))
+		}
 	}
 	let actualDigest = ComputeAnswerDigest(secret, decoded.nonce, parsed)
-	if !crypto.ConstantTimeEq(storedDigest.AsSlice(), actualDigest.AsSlice()) {
+	let ok = crypto.ConstantTimeEq(storedDigest.AsSlice(), actualDigest.AsSlice())
+	crypto.Zeroize(storedDigest.AsSlice())
+	crypto.Zeroize(actualDigest.AsSlice())
+	if !ok {
 		return .Err(CaptchaError.New(.WrongAnswer, "incorrect math captcha answer"))
 	}
 	.Ok(.())
@@ -482,22 +703,21 @@ pub fun VerifySlider(
 	nowSec: I64,
 	var cache: ReplayCache,
 ) -> Unit ! CaptchaError {
-	let decoded = match VerifyAndDecodeToken(secret, token, .Slider, nowSec, var cache) {
-		.Ok(d) => d
-		.Err(e) => return .Err(e)
-	}
+	let decoded = try VerifyAndDecodeToken(secret, token, .Slider, nowSec, var cache)
 	let maskedX = match ParseI64Strict(decoded.digestHex) {
 		.Some(v) => v
 		.None => return .Err(CaptchaError.New(.InvalidToken, "invalid masked slider offset"))
 	}
 	let mask = ComputeSliderMask(secret, decoded.nonce)
 	let targetX = maskedX ^ mask
-	let diff = if userX >= targetX {
-		userX - targetX
-	} else {
-		targetX - userX
+	if targetX < 0 || targetX > MAX_SLIDER_TARGET_X {
+		return .Err(CaptchaError.New(.InvalidToken, "slider target out of bounds"))
 	}
-	if diff > decoded.tolerancePx {
+	// Overflow-safe bounds check (prevents I64 subtraction overflow on extreme negative userX).
+	if userX < 0 || userX > MAX_SLIDER_TARGET_X {
+		return .Err(CaptchaError.New(.WrongAnswer, "slider offset outside valid range"))
+	}
+	if userX < targetX - decoded.tolerancePx || userX > targetX + decoded.tolerancePx {
 		return .Err(CaptchaError.New(.WrongAnswer, "slider offset outside tolerance window"))
 	}
 	.Ok(.())

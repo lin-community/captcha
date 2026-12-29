@@ -4,6 +4,33 @@ import draw2d
 import image
 import std.rand
 
+/// Minimum text captcha character count.
+pub const MIN_TEXT_LENGTH: I64 = 4
+
+/// Maximum text captcha character count.
+pub const MAX_TEXT_LENGTH: I64 = 8
+
+/// Minimum text captcha image width in pixels.
+pub const MIN_TEXT_WIDTH: I64 = 120
+
+/// Minimum math captcha image width in pixels.
+pub const MIN_MATH_WIDTH: I64 = 140
+
+/// Minimum slider captcha image width in pixels.
+pub const MIN_SLIDER_WIDTH: I64 = 220
+
+/// Maximum image width in pixels for any captcha generator.
+pub const MAX_IMAGE_WIDTH: I64 = 1024
+
+/// Minimum text/math captcha image height in pixels.
+pub const MIN_IMAGE_HEIGHT: I64 = 44
+
+/// Minimum slider captcha image height in pixels.
+pub const MIN_SLIDER_HEIGHT: I64 = 110
+
+/// Maximum image height in pixels for any captcha generator.
+pub const MAX_IMAGE_HEIGHT: I64 = 512
+
 /// Generated distorted alphanumeric text captcha challenge.
 pub struct TextCaptcha {
 	pub imagePng: List[U8]
@@ -36,6 +63,30 @@ pub struct SliderCaptcha {
 	pub expiresAt: I64
 }
 
+/// Unbiased OS CSPRNG uniform integer in `[lo, hiExclusive)` via rejection sampling.
+/// Used for all secret challenge answers so visual noise PRNG state cannot be inverted to recover answers.
+fun CsprngRange(lo: I64, hiExclusive: I64) -> I64 ! CaptchaError {
+	if hiExclusive <= lo {
+		return .Ok(lo)
+	}
+	let span = (hiExclusive - lo) as U64
+	let maxU64: U64 = 0xFFFFFFFFFFFFFFFFu64
+	let limit = maxU64 - maxU64 % span
+	var attempts: I64 = 0
+	for attempts < 64 {
+		let v = match rand.U64() {
+			.Ok(x) => x
+			.Err(e) => return .Err(CaptchaError.New(.RngFailed, e.ToString()))
+		}
+		if v < limit {
+			return .Ok(lo + (v % span) as I64)
+		}
+		attempts += 1
+	}
+	.Err(CaptchaError.New(.RngFailed, "OS CSPRNG rejection sampling exhausted"))
+}
+
+/// Fast non-cryptographic PRNG used ONLY for visual background noise/jitter (never for challenge answers).
 struct XorShift64 {
 	state: U64
 }
@@ -176,48 +227,41 @@ pub fun GenerateText(
 	width: I64,
 	height: I64,
 ) -> TextCaptcha ! CaptchaError {
-	let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	let len = if length < 4 {
-		4
-	} else if length > 8 {
-		8
-	} else {
-		length
+	try ValidateSecret(secret)
+	_ = try ValidateCreateTimestamps(nowSec, ttlSec)
+	if length < MIN_TEXT_LENGTH || length > MAX_TEXT_LENGTH {
+		return .Err(CaptchaError.New(.EncodeFailed, "text length must be within 4..=8 characters"))
 	}
-	let w = if width < 120 { 160 } else { width }
-	let h = if height < 44 { 56 } else { height }
-	var rng = match XorShift64.FromEntropy() {
-		.Ok(r) => r
-		.Err(e) => return .Err(e)
+	if width < MIN_TEXT_WIDTH || width > MAX_IMAGE_WIDTH {
+		return .Err(CaptchaError.New(.EncodeFailed, "text image width must be within 120..=1024 pixels"))
+	}
+	if height < MIN_IMAGE_HEIGHT || height > MAX_IMAGE_HEIGHT {
+		return .Err(CaptchaError.New(.EncodeFailed, "text image height must be within 44..=512 pixels"))
 	}
 
+	let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	let sb = StringBuilder.New()
 	var i = 0
-	for i < len {
-		let idx = rng.Range(0, alphabet.Len())
+	for i < length {
+		let idx = try CsprngRange(0, alphabet.Len())
 		sb.AppendByte(alphabet.ByteAt(idx))
 		i += 1
 	}
 	let code = sb.Build()
-	let tok = match CreateTextToken(secret, code, nowSec, ttlSec) {
-		.Ok(t) => t
-		.Err(e) => return .Err(e)
-	}
+	let tok = try CreateTextToken(secret, code, nowSec, ttlSec)
 
-	var canvas = draw2d.CanvasRgba.New(w, h)
+	var rng = try XorShift64.FromEntropy()
+	var canvas = draw2d.CanvasRgba.New(width, height)
 	DrawNoiseBackground(var canvas, var rng)
-	let scale = if h >= 56 { 3 } else { 2 }
+	let scale = if height >= 56 { 3 } else { 2 }
 	DrawDistortedGlyphs(var canvas, code, scale, var rng)
-	let png = match CanvasToPng(canvas) {
-		.Ok(p) => p
-		.Err(e) => return .Err(e)
-	}
+	let png = try CanvasToPng(canvas)
 
 	.Ok(TextCaptcha{
 		imagePng: png
 		token: tok.token
-		width: w
-		height: h
+		width: width
+		height: height
 		expiresAt: tok.expiresAt
 	})
 }
@@ -230,53 +274,50 @@ pub fun GenerateMath(
 	width: I64,
 	height: I64,
 ) -> MathCaptcha ! CaptchaError {
-	let w = if width < 140 { 180 } else { width }
-	let h = if height < 44 { 56 } else { height }
-	var rng = match XorShift64.FromEntropy() {
-		.Ok(r) => r
-		.Err(e) => return .Err(e)
+	try ValidateSecret(secret)
+	_ = try ValidateCreateTimestamps(nowSec, ttlSec)
+	if width < MIN_MATH_WIDTH || width > MAX_IMAGE_WIDTH {
+		return .Err(CaptchaError.New(.EncodeFailed, "math image width must be within 140..=1024 pixels"))
+	}
+	if height < MIN_IMAGE_HEIGHT || height > MAX_IMAGE_HEIGHT {
+		return .Err(CaptchaError.New(.EncodeFailed, "math image height must be within 44..=512 pixels"))
 	}
 
-	let op = rng.Range(0, 3)
+	let op = try CsprngRange(0, 3)
 	var a = 0
 	var b = 0
 	var ans = 0
 	var expr = ""
 	if op == 0 {
-		a = rng.Range(10, 50)
-		b = rng.Range(1, 30)
+		a = try CsprngRange(10, 50)
+		b = try CsprngRange(1, 30)
 		ans = a + b
 		expr = "${a}+${b}=?"
 	} else if op == 1 {
-		a = rng.Range(20, 60)
-		b = rng.Range(1, a)
+		a = try CsprngRange(20, 60)
+		b = try CsprngRange(1, a)
 		ans = a - b
 		expr = "${a}-${b}=?"
 	} else {
-		a = rng.Range(2, 10)
-		b = rng.Range(2, 10)
+		a = try CsprngRange(2, 10)
+		b = try CsprngRange(2, 10)
 		ans = a * b
 		expr = "${a}*${b}=?"
 	}
 
-	let tok = match CreateMathToken(secret, ans, nowSec, ttlSec) {
-		.Ok(t) => t
-		.Err(e) => return .Err(e)
-	}
-	var canvas = draw2d.CanvasRgba.New(w, h)
+	let tok = try CreateMathToken(secret, ans, nowSec, ttlSec)
+	var rng = try XorShift64.FromEntropy()
+	var canvas = draw2d.CanvasRgba.New(width, height)
 	DrawNoiseBackground(var canvas, var rng)
-	let scale = if h >= 56 { 3 } else { 2 }
+	let scale = if height >= 56 { 3 } else { 2 }
 	DrawDistortedGlyphs(var canvas, expr, scale, var rng)
-	let png = match CanvasToPng(canvas) {
-		.Ok(p) => p
-		.Err(e) => return .Err(e)
-	}
+	let png = try CanvasToPng(canvas)
 
 	.Ok(MathCaptcha{
 		imagePng: png
 		token: tok.token
-		width: w
-		height: h
+		width: width
+		height: height
 		expiresAt: tok.expiresAt
 	})
 }
@@ -354,25 +395,30 @@ pub fun GenerateSlider(
 	height: I64,
 	tolerancePx: I64,
 ) -> SliderCaptcha ! CaptchaError {
-	let w = if width < 220 { 260 } else { width }
-	let h = if height < 110 { 130 } else { height }
+	try ValidateSecret(secret)
+	_ = try ValidateCreateTimestamps(nowSec, ttlSec)
+	try ValidateSliderTolerance(tolerancePx)
+	if width < MIN_SLIDER_WIDTH || width > MAX_IMAGE_WIDTH {
+		return .Err(CaptchaError.New(.EncodeFailed, "slider image width must be within 220..=1024 pixels"))
+	}
+	if height < MIN_SLIDER_HEIGHT || height > MAX_IMAGE_HEIGHT {
+		return .Err(CaptchaError.New(.EncodeFailed, "slider image height must be within 110..=512 pixels"))
+	}
+
 	let bodySize = 36
 	let knobR = 8
 	let pieceW = bodySize + knobR
 	let pieceH = bodySize + knobR
-	var rng = match XorShift64.FromEntropy() {
-		.Ok(r) => r
-		.Err(e) => return .Err(e)
-	}
 
 	let minX = pieceW + 24
-	let maxX = w - pieceW - 12
-	let targetX = rng.Range(minX, maxX)
+	let maxX = width - pieceW - 12
+	let targetX = try CsprngRange(minX, maxX)
 	let minY = 12
-	let maxY = h - pieceH - 12
-	let targetY = rng.Range(minY, maxY)
+	let maxY = height - pieceH - 12
+	let targetY = try CsprngRange(minY, maxY)
 
-	var bg = draw2d.CanvasRgba.New(w, h)
+	var rng = try XorShift64.FromEntropy()
+	var bg = draw2d.CanvasRgba.New(width, height)
 	DrawScenicBackground(var bg, var rng)
 
 	var piece = draw2d.CanvasRgba.NewFilled(pieceW, pieceH, draw2d.COLOR_TRANSPARENT)
@@ -406,18 +452,9 @@ pub fun GenerateSlider(
 		py += 1
 	}
 
-	let bgPng = match CanvasToPng(bg) {
-		.Ok(p) => p
-		.Err(e) => return .Err(e)
-	}
-	let piecePng = match CanvasToPng(piece) {
-		.Ok(p) => p
-		.Err(e) => return .Err(e)
-	}
-	let tok = match CreateSliderToken(secret, targetX, tolerancePx, nowSec, ttlSec) {
-		.Ok(t) => t
-		.Err(e) => return .Err(e)
-	}
+	let bgPng = try CanvasToPng(bg)
+	let piecePng = try CanvasToPng(piece)
+	let tok = try CreateSliderToken(secret, targetX, tolerancePx, nowSec, ttlSec)
 
 	.Ok(SliderCaptcha{
 		backgroundPng: bgPng
@@ -425,9 +462,9 @@ pub fun GenerateSlider(
 		targetY: targetY
 		pieceWidth: pieceW
 		pieceHeight: pieceH
-		width: w
-		height: h
-		tolerancePx: if tolerancePx < 0 { 0 } else { tolerancePx }
+		width: width
+		height: height
+		tolerancePx: tolerancePx
 		token: tok.token
 		expiresAt: tok.expiresAt
 	})

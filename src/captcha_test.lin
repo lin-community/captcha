@@ -23,6 +23,114 @@ fun AssertPngSignature(t: ^testing.Test, png: List[U8], label: String) {
 	}
 }
 
+// Placed first per C19 (--race allocation-heavy test isolation).
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentReplayRaceAndRendering(t: ^testing.Test) {
+	let secret = TestSecret()
+	let now: I64 = 1700001000
+
+	// 1. Concurrent replay race: 8 goroutines contend on the SAME token; ONLY ONE may win!
+	let sharedCache = ReplayCache.Default()
+	var round = 0
+	for round < 20 {
+		let tok = match CreateTextToken(secret.AsSlice(), "K9M4P", now, 120) {
+			.Ok(r) => r.token
+			.Err(e) => {
+				t.Fail("CreateTextToken failed: ${e.ToString()}")
+				return
+			}
+		}
+		let racers: List[Task[I64]] = []
+		var r = 0
+		for r < 8 {
+			let secCopy = secret
+			let tokCopy = tok
+			let cacheCopy = sharedCache
+			let tk = spawn {
+				var c = cacheCopy
+				match VerifyText(secCopy.AsSlice(), tokCopy, "k9m4p", now + 1, var c) {
+					.Ok(_) => 1
+					.Err(e) => if e.kind.Name() == "ReplayDetected" {
+						0
+					} else {
+						-1
+					}
+				}
+			}
+			racers.Push(tk)
+			r += 1
+		}
+		var wins = 0
+		for tk in racers {
+			let res = tk.Join()
+			t.Assert(res == 0 || res == 1, "unexpected error in replay race")
+			wins += res
+		}
+		t.Equal(wins, 1)
+		round += 1
+	}
+	t.Equal(sharedCache.Len(), 20)
+
+	// 2. Concurrent issue + verify + ReplayCache contention + concurrent PNG rendering.
+	let stressCache = ReplayCache.New(256)
+	let workers: List[Task[Bool]] = []
+	var w = 0
+	for w < 4 {
+		let wid = w
+		let secCopy = secret
+		let cacheCopy = stressCache
+		let tk = spawn {
+			var c = cacheCopy
+			var ok = true
+			var i = 0
+			for i < 10 {
+				let ts = now + wid * 10 + i
+				match CreateMathToken(secCopy.AsSlice(), 100 + i, ts, 120) {
+					.Ok(mt) => {
+						match VerifyMath(secCopy.AsSlice(), mt.token, "${100 + i}", ts + 1, var c) {
+							.Ok(_) => {}
+							.Err(_) => {
+								ok = false
+							}
+						}
+						// Immediate replay MUST fail.
+						match VerifyMath(secCopy.AsSlice(), mt.token, "${100 + i}", ts + 2, var c) {
+							.Ok(_) => {
+								ok = false
+							}
+							.Err(e) => if e.kind.Name() != "ReplayDetected" {
+								ok = false
+							}
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if i < 2 {
+					if GenerateText(secCopy.AsSlice(), ts, 120, 5, 160, 56).IsErr() {
+						ok = false
+					}
+					if GenerateMath(secCopy.AsSlice(), ts, 120, 180, 56).IsErr() {
+						ok = false
+					}
+					if GenerateSlider(secCopy.AsSlice(), ts, 120, 260, 130, 5).IsErr() {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			ok
+		}
+		workers.Push(tk)
+		w += 1
+	}
+	for tk in workers {
+		t.Assert(tk.Join(), "concurrent stress worker failed")
+	}
+}
+
 @Test
 fun TestTextTokenVerifyReplayExpiryAndForgery(t: ^testing.Test) {
 	let secret = TestSecret()
@@ -44,6 +152,10 @@ fun TestTextTokenVerifyReplayExpiryAndForgery(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected WrongAnswer")
 		.Err(e) => t.Equal(e.kind.Name(), "WrongAnswer")
 	}
+	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 6, var wrongCache) {
+		.Ok(_) => t.Fail("expected ReplayDetected after failed guess")
+		.Err(e) => t.Equal(e.kind.Name(), "ReplayDetected")
+	}
 
 	// Valid case-insensitive answer passes once.
 	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 5, var cache) {
@@ -57,11 +169,23 @@ fun TestTextTokenVerifyReplayExpiryAndForgery(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind.Name(), "ReplayDetected")
 	}
 
-	// Expired token MUST fail.
-	var expCache = ReplayCache.Default()
-	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 61, var expCache) {
-		.Ok(_) => t.Fail("expected Expired")
+	// Expired token MUST fail (both now == exp and now > exp).
+	var expCache1 = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 60, var expCache1) {
+		.Ok(_) => t.Fail("expected Expired at now == exp")
 		.Err(e) => t.Equal(e.kind.Name(), "Expired")
+	}
+	var expCache2 = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 61, var expCache2) {
+		.Ok(_) => t.Fail("expected Expired at now > exp")
+		.Err(e) => t.Equal(e.kind.Name(), "Expired")
+	}
+
+	// Last valid second (now == exp - 1) MUST pass.
+	var edgeCache = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), tok, "ab7k9", now + 59, var edgeCache) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected valid at now == exp - 1, got ${e.ToString()}")
 	}
 
 	// Forged MAC MUST fail (flip an interior base64url char so padding bits stay canonical).
@@ -150,6 +274,13 @@ fun TestSliderToleranceBoundaryAndMasking(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected |dx| > tol to fail")
 		.Err(e) => t.Equal(e.kind.Name(), "WrongAnswer")
 	}
+
+	// Extreme negative userX (I64 overflow attack!) MUST fail cleanly.
+	var c4 = ReplayCache.Default()
+	match VerifySlider(secret.AsSlice(), tok, -9223372036854775807 - 1, now + 2, var c4) {
+		.Ok(_) => t.Fail("expected extreme negative userX to fail")
+		.Err(e) => t.Equal(e.kind.Name(), "WrongAnswer")
+	}
 }
 
 @Test
@@ -196,4 +327,231 @@ fun TestReplayCacheBoundedEviction(t: ^testing.Test) {
 	t.Assert(!cache.Contains("nonce-1", 10))
 	t.Assert(cache.Contains("nonce-2", 10))
 	t.Assert(cache.Contains("nonce-3", 10))
+
+	// Expired entries purged automatically.
+	t.Assert(!cache.CheckAndMark("", 200, 10))
+	t.Assert(!cache.CheckAndMark("nonce-exp", 10, 10))
+	cache.PurgeExpired(100)
+	t.Equal(cache.Len(), 0)
+}
+
+@Test
+fun TestTortureFutureIatOverflowAndMalformedTimestamps(t: ^testing.Test) {
+	let secret = TestSecret()
+	let now: I64 = 1700000500
+
+	// 1. Future iat (verification clock earlier than issuedAt) MUST fail closed.
+	let tok = match CreateTextToken(secret.AsSlice(), "XY7Z9", now, 60) {
+		.Ok(r) => r.token
+		.Err(e) => {
+			t.Fail("CreateTextToken failed: ${e.ToString()}")
+			return
+		}
+	}
+	var c1 = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), tok, "XY7Z9", now - 1, var c1) {
+		.Ok(_) => t.Fail("future issuedAt (now < iat) must be rejected")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidToken")
+	}
+	// Exact iat == now passes.
+	match VerifyText(secret.AsSlice(), tok, "XY7Z9", now, var c1) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact now == iat should pass: ${e.ToString()}")
+	}
+
+	// 2. Negative nowSec rejected.
+	var c2 = ReplayCache.Default()
+	match VerifyText(secret.AsSlice(), tok, "XY7Z9", -1, var c2) {
+		.Ok(_) => t.Fail("negative nowSec must be rejected")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidToken")
+	}
+
+	// 3. Crafted validly-signed tokens with inverted/negative/excessive-TTL/overflow timestamps fail closed.
+	let nonce = "0123456789abcdef0123456789abcdef"
+	let digest = bytes.HexEncodeSlice(ComputeAnswerDigest(secret.AsSlice(), nonce, "xy7z9").AsSlice())
+	let badPayloads: Slice[String] = [
+		"txt|${nonce}|${now + 100}|${now + 50}|0|${digest}",
+		"txt|${nonce}|${now}|${now}|0|${digest}",
+		"txt|${nonce}|-10|${now + 60}|0|${digest}",
+		"txt|${nonce}|${now}|${now + MAX_TTL_SECONDS + 1}|0|${digest}",
+		"txt|${nonce}|99999999999999999999|${now + 60}|0|${digest}",
+		"txt|${nonce}|${now}|99999999999999999999|0|${digest}",
+		"txt|${nonce}|${now}|${now + 60}|5|${digest}",
+		"txt|short|${now}|${now + 60}|0|${digest}",
+	]
+	// inverted issuedAt > expiresAt
+	// zero TTL issuedAt == expiresAt
+	// negative issuedAt
+	// TTL > 24h cap
+	// I64 overflow issuedAt
+	// I64 overflow expiresAt
+	// non-zero tolerance on text token
+	// short nonce (< 16)
+	for p in badPayloads {
+		let signed = SignPayload(secret.AsSlice(), p)
+		var c = ReplayCache.Default()
+		match VerifyText(secret.AsSlice(), signed, "XY7Z9", now + 1, var c) {
+			.Ok(_) => t.Fail("crafted bad payload must fail: ${p}")
+			.Err(e) => t.Equal(e.kind.Name(), "InvalidToken")
+		}
+	}
+}
+
+@Test
+fun TestTortureTamperingSecretsNormalizationAndZeroize(t: ^testing.Test) {
+	let secret = TestSecret()
+	let wrongSecret = bytes.FromStringBytes("other-secret-captcha-hmac-key-32")
+	let now: I64 = 1700000600
+
+	// SecretKey.Generate / New / Zeroize lifecycle.
+	var sk = match SecretKey.Generate() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail("SecretKey.Generate failed: ${e.ToString()}")
+			return
+		}
+	}
+	t.Equal(sk.Len(), 32)
+	let skTok = match CreateTextToken(sk.AsSlice(), "Q8W2R", now, 60) {
+		.Ok(r) => r.token
+		.Err(e) => {
+			t.Fail("CreateTextToken with SecretKey failed: ${e.ToString()}")
+			return
+		}
+	}
+	var skCache = ReplayCache.Default()
+	t.Assert(VerifyText(sk.AsSlice(), skTok, "q8w2r", now + 1, var skCache).IsOk())
+	sk.Zeroize()
+	t.Equal(sk.Len(), 0)
+
+	// Empty and short secrets (< 16 bytes) rejected.
+	let shortKey = bytes.FromStringBytes("too-short-15byt")
+	let emptyKey: List[U8] = []
+	t.Assert(SecretKey.New(emptyKey.AsSlice()).IsErr())
+	t.Assert(SecretKey.New(shortKey.AsSlice()).IsErr())
+	match CreateTextToken(emptyKey.AsSlice(), "ABCD", now, 60) {
+		.Ok(_) => t.Fail("empty secret must fail")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidKey")
+	}
+	match CreateTextToken(shortKey.AsSlice(), "ABCD", now, 60) {
+		.Ok(_) => t.Fail("short secret must fail")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidKey")
+	}
+
+	let txtTok = match CreateTextToken(secret.AsSlice(), "Ab7K9", now, 60) {
+		.Ok(r) => r.token
+		.Err(e) => {
+			t.Fail("CreateTextToken failed: ${e.ToString()}")
+			return
+		}
+	}
+
+	// Wrong secret rejected with InvalidSignature.
+	var cWrong = ReplayCache.Default()
+	match VerifyText(wrongSecret.AsSlice(), txtTok, "ab7k9", now + 1, var cWrong) {
+		.Ok(_) => t.Fail("wrong secret must fail")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidSignature")
+	}
+
+	// Cross-kind confusion: text token passed to VerifyMath / VerifySlider rejected.
+	var cKind1 = ReplayCache.Default()
+	match VerifyMath(secret.AsSlice(), txtTok, "42", now + 1, var cKind1) {
+		.Ok(_) => t.Fail("text token in VerifyMath must fail")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidToken")
+	}
+	var cKind2 = ReplayCache.Default()
+	match VerifySlider(secret.AsSlice(), txtTok, 100, now + 1, var cKind2) {
+		.Ok(_) => t.Fail("text token in VerifySlider must fail")
+		.Err(e) => t.Equal(e.kind.Name(), "InvalidToken")
+	}
+
+	// Corrupted/truncated base64url, wrong version, missing/extra segments, oversized token.
+	let badTokens: Slice[String] = [
+		"", "v1.onlytwo", "v2.abc.def", "v1..def", "v1.abc.", "v1.!!!.!!!", "v1.abc.def.ghi",
+		txtTok[0..txtTok.Len() - 5],
+	]
+	for bt in badTokens {
+		var c = ReplayCache.Default()
+		t.Assert(VerifyText(secret.AsSlice(), bt, "ab7k9", now + 1, var c).IsErr(), "bad token must fail: ${bt}")
+	}
+
+	// Control-character & internal whitespace smuggling rejected in VerifyText and VerifyMath.
+	let smuggledText: Slice[String] = [
+		"ab7k9\r\n", "\nab7k9", "ab7k9\0", "\tab7k9", "ab 7k9", "ab7k9\x7F",
+	]
+	for ans in smuggledText {
+		var c = ReplayCache.Default()
+		match VerifyText(secret.AsSlice(), txtTok, ans, now + 1, var c) {
+			.Ok(_) => t.Fail("smuggled text answer must fail")
+			.Err(e) => t.Equal(e.kind.Name(), "WrongAnswer")
+		}
+	}
+
+	let mathTok = match CreateMathToken(secret.AsSlice(), 42, now, 60) {
+		.Ok(r) => r.token
+		.Err(e) => {
+			t.Fail("CreateMathToken failed: ${e.ToString()}")
+			return
+		}
+	}
+	let smuggledMath: Slice[String] = [
+		"42\n", "42\0", "\t42", "4 2", "42.0", "+42", "99999999999999999999",
+	]
+	for ans in smuggledMath {
+		var c = ReplayCache.Default()
+		match VerifyMath(secret.AsSlice(), mathTok, ans, now + 1, var c) {
+			.Ok(_) => t.Fail("smuggled/invalid math answer must fail: ${ans}")
+			.Err(e) => t.Equal(e.kind.Name(), "WrongAnswer")
+		}
+	}
+}
+
+@Test
+fun TestTortureInputBoundsAndDoSGuards(t: ^testing.Test) {
+	let secret = TestSecret()
+	let now: I64 = 1700000700
+
+	// TTL DoS bounds: zero, negative, > 86400, overflow rejected.
+	t.Assert(CreateTextToken(secret.AsSlice(), "ABCD", now, 0).IsErr())
+	t.Assert(CreateTextToken(secret.AsSlice(), "ABCD", now, -60).IsErr())
+	t.Assert(CreateTextToken(secret.AsSlice(), "ABCD", now, MAX_TTL_SECONDS + 1).IsErr())
+	t.Assert(CreateTextToken(secret.AsSlice(), "ABCD", I64_MAX - 10, 60).IsErr())
+	t.Assert(CreateTextToken(secret.AsSlice(), "ABCD", -1, 60).IsErr())
+	t.Assert(CreateMathToken(secret.AsSlice(), 7, now, 0).IsErr())
+	t.Assert(CreateSliderToken(secret.AsSlice(), 100, 5, now, 0).IsErr())
+
+	// Slider tolerance & targetX bounds: zero, negative, huge tolerance/targetX rejected.
+	t.Assert(CreateSliderToken(secret.AsSlice(), 100, 0, now, 60).IsErr())
+	t.Assert(CreateSliderToken(secret.AsSlice(), 100, -5, now, 60).IsErr())
+	t.Assert(CreateSliderToken(secret.AsSlice(), 100, MAX_SLIDER_TOLERANCE_PX + 1, now, 60).IsErr())
+	t.Assert(CreateSliderToken(secret.AsSlice(), -1, 5, now, 60).IsErr())
+	t.Assert(CreateSliderToken(secret.AsSlice(), MAX_SLIDER_TARGET_X + 1, 5, now, 60).IsErr())
+
+	// Text answer validation in CreateTextToken.
+	t.Assert(CreateTextToken(secret.AsSlice(), "", now, 60).IsErr())
+	t.Assert(CreateTextToken(secret.AsSlice(), "   ", now, 60).IsErr())
+	t.Assert(CreateTextToken(secret.AsSlice(), "AB\nCD", now, 60).IsErr())
+	t.Assert(CreateTextToken(secret.AsSlice(), "AB CD", now, 60).IsErr())
+
+	// Generator DoS dimension & length guards (reject tiny, negative, and huge OOM dimensions).
+	t.Assert(GenerateText(secret.AsSlice(), now, 60, 3, 160, 56).IsErr())
+	t.Assert(GenerateText(secret.AsSlice(), now, 60, 9, 160, 56).IsErr())
+	t.Assert(GenerateText(secret.AsSlice(), now, 60, 5, 119, 56).IsErr())
+	t.Assert(GenerateText(secret.AsSlice(), now, 60, 5, 1025, 56).IsErr())
+	t.Assert(GenerateText(secret.AsSlice(), now, 60, 5, 160, 43).IsErr())
+	t.Assert(GenerateText(secret.AsSlice(), now, 60, 5, 160, 513).IsErr())
+	t.Assert(GenerateText(secret.AsSlice(), now, 60, 5, 100000, 100000).IsErr())
+
+	t.Assert(GenerateMath(secret.AsSlice(), now, 60, 139, 56).IsErr())
+	t.Assert(GenerateMath(secret.AsSlice(), now, 60, 1025, 56).IsErr())
+	t.Assert(GenerateMath(secret.AsSlice(), now, 60, 180, 43).IsErr())
+	t.Assert(GenerateMath(secret.AsSlice(), now, 60, 180, 513).IsErr())
+
+	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 219, 130, 5).IsErr())
+	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 1025, 130, 5).IsErr())
+	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 260, 109, 5).IsErr())
+	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 260, 513, 5).IsErr())
+	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 260, 130, 0).IsErr())
+	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 260, 130, -2).IsErr())
+	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 260, 130, 51).IsErr())
 }
