@@ -5,27 +5,27 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.0"
-rev = "9db239125ff96bb7919b41f6f989d43e40de14ae"
+rev = "b0865a991579fa8ea768bd3d45bde9497ca2f3fa"
 pkg = "lin-community/bytes"
-version = "0.3.6"
+version = "0.3.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "draw2d"
 git = "https://github.com/lin-community/draw2d.git"
 requested = "version:>=0.2.0"
-rev = "c4db863eab1e3a6df405d54278148229591c69f4"
+rev = "a19985eb8de6d80f9ce544cbe3113fc81acb63f5"
 pkg = "lin-community/draw2d"
-version = "0.2.3"
+version = "0.3.0"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
-requested = "version:>=0.3.0"
-rev = "9e233c688d51d813725d702b62ec192d27106328"
+requested = "version:>=0.3.3"
+rev = "cffcda8d1865ceff843732486a5ef0bed3b0fa95"
 pkg = "lin-community/gzip"
-version = "0.3.1"
+version = "0.3.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -33,8 +33,8 @@ deps = ["bytes"]
 name = "image"
 git = "https://github.com/lin-community/image.git"
 requested = "version:>=0.2.0"
-rev = "8874968a2581e4408d259916e65c8eab20392996"
+rev = "1e5960dbd3d6452c6f25521933c6c1693bf23d63"
 pkg = "lin-community/image"
-version = "0.2.4"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["gzip"]

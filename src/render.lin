@@ -100,6 +100,7 @@ def XorShift64 {
 		.Ok(XorShift64{ state: seed })
 	}
 
+	@Inline
 	fun NextU64(var self) -> U64 {
 		var x = self.state
 		x = x ^ (x << 13)
@@ -109,12 +110,29 @@ def XorShift64 {
 		x
 	}
 
+	@Inline
 	fun Range(var self, lo: I64, hiExclusive: I64) -> I64 {
 		if hiExclusive <= lo {
 			return lo
 		}
 		let span = (hiExclusive - lo) as U64
 		lo + (self.NextU64() % span) as I64
+	}
+}
+
+@NoGC
+fun UnpackCanvasRgba(src: Slice[U32], dst: Slice[U8]) {
+	let n = src.Len()
+	var i: I64 = 0
+	var di: I64 = 0
+	for i < n {
+		let c = src[i]
+		dst[di] = ((c >> 24u32) & 0xFFu32) as U8
+		dst[di + 1] = ((c >> 16u32) & 0xFFu32) as U8
+		dst[di + 2] = ((c >> 8u32) & 0xFFu32) as U8
+		dst[di + 3] = (c & 0xFFu32) as U8
+		i += 1
+		di += 4
 	}
 }
 
@@ -125,20 +143,7 @@ fun CanvasToPng(canvas: draw2d.CanvasRgba) -> List[U8] ! CaptchaError {
 		.Ok(i) => i
 		.Err(e) => return .Err(CaptchaError.New(.EncodeFailed, e))
 	}
-	var y = 0
-	for y < h {
-		var x = 0
-		for x < w {
-			let c = canvas.GetPixel(x, y)
-			let r = draw2d.RgbaToR(c)
-			let g = draw2d.RgbaToG(c)
-			let b = draw2d.RgbaToB(c)
-			let a = draw2d.RgbaToA(c)
-			img.SetPixel(x, y, image.Color.Rgba(r, g, b, a))
-			x += 1
-		}
-		y += 1
-	}
+	UnpackCanvasRgba(canvas.Pixels().AsSlice(), img.pixels.AsSlice())
 	match image.EncodePng(img) {
 		.Ok(png) => .Ok(png)
 		.Err(e) => .Err(CaptchaError.New(.EncodeFailed, e))
@@ -239,15 +244,20 @@ pub fun GenerateText(
 		return .Err(CaptchaError.New(.EncodeFailed, "text image height must be within 44..=512 pixels"))
 	}
 
+	// 32-character alphabet (2^5): 1 OS CSPRNG U64 supplies 64 unbiased bits (>= 8*5=40 bits needed).
 	let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	let sb = StringBuilder.New()
+	let bits = match rand.U64() {
+		.Ok(v) => v
+		.Err(e) => return .Err(CaptchaError.New(.RngFailed, e.ToString()))
+	}
+	var codeBuf: Array[U8, 8] = Array.Zero()
 	var i = 0
 	for i < length {
-		let idx = try CsprngRange(0, alphabet.Len())
-		sb.AppendByte(alphabet.ByteAt(idx))
+		let idx = ((bits >> ((i * 5) as U64)) & 31u64) as I64
+		codeBuf[i] = alphabet.ByteAt(idx)
 		i += 1
 	}
-	let code = sb.Build()
+	let code = String.FromBytes(codeBuf.AsSlice()[0..length])
 	let tok = try CreateTextToken(secret, code, nowSec, ttlSec)
 
 	var rng = try XorShift64.FromEntropy()

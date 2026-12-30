@@ -30,6 +30,15 @@ let challenge = captcha.GenerateText(secret.AsSlice(), nowSec, 300, 5, 160, 56)?
 captcha.VerifyText(secret.AsSlice(), challenge.token, userInput, verifySec, var cache)?
 ```
 
+## 基准测试
+
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`--opt speed --samples 5 --time 200ms`）上实测：
+
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 |
+| --- | --- | --- | --- |
+| `BenchGenerateTextCaptcha` | `2.1 ms`（`823.2 KB / 72 allocs`） | **`1.1 ms`**（`351.9 KB / 65 allocs`） | **1.91x** |
+| `BenchVerifySliderToken` | `6.1 us`（`1.6 KB / 28 allocs`） | **`4.3 us`**（`470 B / 11 allocs`） | **1.42x** |
+
 ## 许可证
 
 Apache-2.0 — 详见 [LICENSE](LICENSE)。

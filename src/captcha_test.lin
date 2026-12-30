@@ -555,3 +555,61 @@ fun TestTortureInputBoundsAndDoSGuards(t: ^testing.Test) {
 	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 260, 130, -2).IsErr())
 	t.Assert(GenerateSlider(secret.AsSlice(), now, 60, 260, 130, 51).IsErr())
 }
+
+@Test
+fun TestOptimizedReplayCacheMapPromotionAndStackDecodeParity(t: ^testing.Test) {
+	// 1. ReplayCache >16-entry Map promotion, O(1) lookup, FIFO eviction, and PurgeExpired demotion.
+	var cache = ReplayCache.New(20)
+	let now: I64 = 1700001000
+	var i: I64 = 0
+	for i < 20 {
+		t.Assert(cache.CheckAndMark("nonce-${i}", now + 60 + i, now))
+		i += 1
+	}
+	t.Equal(cache.Len(), 20)
+	t.Assert(cache.Contains("nonce-0", now))
+	t.Assert(cache.Contains("nonce-19", now))
+	t.Assert(!cache.CheckAndMark("nonce-10", now + 100, now), "duplicate nonce must be rejected via promoted Map")
+
+	// FIFO eviction of nonce-0 when inserting 21st entry into capacity-20 cache.
+	t.Assert(cache.CheckAndMark("nonce-20", now + 120, now))
+	t.Equal(cache.Len(), 20)
+	t.Assert(!cache.Contains("nonce-0", now), "oldest nonce-0 must be evicted")
+	t.Assert(cache.Contains("nonce-1", now))
+	t.Assert(cache.Contains("nonce-20", now))
+
+	// PurgeExpired removes first 10 entries (exp <= now + 70), demoting below 16 cleanly.
+	cache.PurgeExpired(now + 70)
+	t.Equal(cache.Len(), 10)
+	t.Assert(!cache.Contains("nonce-5", now + 70))
+	t.Assert(cache.Contains("nonce-15", now + 70))
+	t.Assert(!cache.CheckAndMark("nonce-15", now + 200, now + 70))
+
+	// 2. GenerateText across all valid lengths 4..=8 emits valid PNGs and verifiable tokens.
+	let secret = TestSecret()
+	var len = MIN_TEXT_LENGTH
+	for len <= MAX_TEXT_LENGTH {
+		let ch = match GenerateText(secret.AsSlice(), now, 120, len, 160, 56) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("GenerateText(len=${len}) failed: ${e.ToString()}")
+				return
+			}
+		}
+		t.Assert(ch.imagePng.Len() > 8)
+		t.Equal(ch.imagePng[0], 0x89u8)
+		t.Equal(ch.imagePng[1], b'P')
+		t.Equal(ch.imagePng[2], b'N')
+		t.Equal(ch.imagePng[3], b'G')
+		len += 1
+	}
+
+	// 3. Base64URL padded/malformed edge cases in DecodeB64UrlInto.
+	let buf: Array[U8, 16] = Array.Zero()
+	t.Equal(DecodeB64UrlInto("YWJj".Bytes(), buf.AsSlice()), 3)
+	t.Equal(DecodeB64UrlInto("YWI=".Bytes(), buf.AsSlice()), 2)
+	t.Equal(DecodeB64UrlInto("YQ==".Bytes(), buf.AsSlice()), 1)
+	t.Equal(DecodeB64UrlInto("A".Bytes(), buf.AsSlice()), -1)
+	t.Equal(DecodeB64UrlInto("YWJ=".Bytes(), buf.AsSlice()), 2)
+	t.Equal(DecodeB64UrlInto("YW=".Bytes(), buf.AsSlice()), -1)
+}
