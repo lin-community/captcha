@@ -17,6 +17,15 @@
   - 滑块验证支持签名容差窗口（`|userX - targetX| <= tolerancePx`）。
 - **有界防重放 `ReplayCache`**：单次 nonce 记录，自动清理过期条目并在满容量时按 FIFO 淘汰最旧记录。
 
+## 安装
+
+```toml
+[dependencies]
+"lin-community/captcha" = "0.1.4"
+```
+
+要求 Lin `>=0.22.0`。
+
 ## 使用示例
 
 ```lin
@@ -32,12 +41,12 @@ captcha.VerifyText(secret.AsSlice(), challenge.token, userInput, verifySec, var 
 
 ## 基准测试
 
-在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`--opt speed --samples 5 --time 200ms`）上实测：
+在 `Lin 0.22.0`（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 .`）上实测：
 
-| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 |
-| --- | --- | --- | --- |
-| `BenchGenerateTextCaptcha` | `2.1 ms`（`823.2 KB / 72 allocs`） | **`1.1 ms`**（`351.9 KB / 65 allocs`） | **1.91x** |
-| `BenchVerifySliderToken` | `6.1 us`（`1.6 KB / 28 allocs`） | **`4.3 us`**（`470 B / 11 allocs`） | **1.42x** |
+| 基准项 | `0.1.4` 中位数 | 内存 / 分配 |
+| --- | ---: | ---: |
+| `BenchGenerateTextCaptcha` | `1.3 ms` | `351.8 KB / 59 allocs` |
+| `BenchVerifySliderToken` | `4.9 us` | `476 B / 11 allocs` |
 
 ## 许可证
 

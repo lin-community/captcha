@@ -1,0 +1,354 @@
+//! HMAC-SHA256 signing, Base64URL decoding, and validation helpers for challenge tokens.
+
+import bytes
+import std.crypto
+import std.encoding
+import std.rand
+
+@NoGC
+fun HasControlChars(s: String) -> Bool {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i = 0
+	for i < n {
+		let b = bs[i]
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Trims leading and trailing ASCII space (`0x20`) ONLY — never strips control characters.
+fun TrimSpaces(s: String) -> String {
+	let bs = s.Bytes()
+	var start = 0
+	var end = bs.Len()
+	for start < end && bs[start] == b' ' {
+		start += 1
+	}
+	for end > start && bs[end - 1] == b' ' {
+		end -= 1
+	}
+	if start == 0 && end == bs.Len() {
+		return s
+	}
+	s.Slice(start, end)
+}
+
+@NoGC
+fun HasAnyWhitespace(s: String) -> Bool {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i = 0
+	for i < n {
+		if bs[i] <= 0x20u8 || bs[i] == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Overflow-safe strict decimal `I64` parser (rejects empty, non-digits, and `I64` overflow).
+@NoGC
+fun ParseI64StrictRange(bs: Slice[U8], start: I64, end: I64) -> ?I64 {
+	let n = end - start
+	if n <= 0 || n > 20 {
+		return .None
+	}
+	var i = start
+	var neg = false
+	if bs[i] == b'-' {
+		neg = true
+		i += 1
+		if i >= end {
+			return .None
+		}
+	}
+	var val: I64 = 0
+	for i < end {
+		let b = bs[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		let digit = (b - b'0') as I64
+		if val > (I64_MAX - digit) / 10 {
+			return .None
+		}
+		val = val * 10 + digit
+		i += 1
+	}
+	if neg { .Some(-val) } else { .Some(val) }
+}
+
+fun ParseI64Strict(s: String) -> ?I64 {
+	let bs = s.Bytes()
+	ParseI64StrictRange(bs, 0, bs.Len())
+}
+
+@Inline
+@NoGC
+fun CopyBytesAt(dst: Slice[U8], off: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[off + i] = src[i]
+		i += 1
+	}
+	off + n
+}
+
+fun ComputeTokenMac(secret: Slice[U8], payloadB64: String) -> Array[U8, 32] {
+	let pbs = payloadB64.Bytes()
+	let totalLen = 4 + pbs.Len()
+	if totalLen <= 256 {
+		let buf: Array[U8, 256] = Array.Zero()
+		let dst = buf.AsSlice()
+		dst[0] = b't'
+		dst[1] = b'o'
+		dst[2] = b'k'
+		dst[3] = b':'
+		_ = CopyBytesAt(dst, 4, pbs)
+		let mac = crypto.HmacSha256(secret, dst[0..totalLen])
+		crypto.Zeroize(dst[0..totalLen])
+		return mac
+	}
+	let msg = List[U8].WithCapacity(totalLen)
+	msg.Push(b't')
+	msg.Push(b'o')
+	msg.Push(b'k')
+	msg.Push(b':')
+	msg.AppendSlice(pbs)
+	let mac = crypto.HmacSha256(secret, msg.AsSlice())
+	crypto.Zeroize(msg.AsSlice())
+	mac
+}
+
+fun ComputeAnswerDigest(secret: Slice[U8], nonce: String, normalizedAnswer: String) -> Array[U8, 32] {
+	let nbs = nonce.Bytes()
+	let abs = normalizedAnswer.Bytes()
+	let totalLen = 5 + nbs.Len() + abs.Len()
+	if totalLen <= 256 {
+		let buf: Array[U8, 256] = Array.Zero()
+		let dst = buf.AsSlice()
+		dst[0] = b'a'
+		dst[1] = b'n'
+		dst[2] = b's'
+		dst[3] = b':'
+		var pos = CopyBytesAt(dst, 4, nbs)
+		dst[pos] = b':'
+		pos += 1
+		_ = CopyBytesAt(dst, pos, abs)
+		let mac = crypto.HmacSha256(secret, dst[0..totalLen])
+		crypto.Zeroize(dst[0..totalLen])
+		return mac
+	}
+	let msg = List[U8].WithCapacity(totalLen)
+	msg.Push(b'a')
+	msg.Push(b'n')
+	msg.Push(b's')
+	msg.Push(b':')
+	msg.AppendSlice(nbs)
+	msg.Push(b':')
+	msg.AppendSlice(abs)
+	let mac = crypto.HmacSha256(secret, msg.AsSlice())
+	crypto.Zeroize(msg.AsSlice())
+	mac
+}
+
+fun ComputeSliderMask(secret: Slice[U8], nonce: String) -> I64 {
+	let nbs = nonce.Bytes()
+	let totalLen = 12 + nbs.Len()
+	let mac = if totalLen <= 96 {
+		let buf: Array[U8, 96] = Array.Zero()
+		let dst = buf.AsSlice()
+		let pos = CopyBytesAt(dst, 0, "slider-mask:".Bytes())
+		_ = CopyBytesAt(dst, pos, nbs)
+		let m = crypto.HmacSha256(secret, dst[0..totalLen])
+		crypto.Zeroize(dst[0..totalLen])
+		m
+	} else {
+		let msg = List[U8].WithCapacity(totalLen)
+		msg.AppendSlice("slider-mask:".Bytes())
+		msg.AppendSlice(nbs)
+		let m = crypto.HmacSha256(secret, msg.AsSlice())
+		crypto.Zeroize(msg.AsSlice())
+		m
+	}
+	let b0 = mac[0] as I64
+	let b1 = mac[1] as I64
+	let b2 = mac[2] as I64
+	let b3 = mac[3] as I64
+	crypto.Zeroize(mac.AsSlice())
+	((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0x7FFFFFFF
+}
+
+fun GenerateNonceHex() -> String ! CaptchaError {
+	match rand.Bytes(16) {
+		.Ok(raw) => {
+			if raw.Len() != 16 {
+				crypto.Zeroize(raw.AsSlice())
+				return .Err(CaptchaError.New(.RngFailed, "OS CSPRNG returned unexpected nonce length"))
+			}
+			let hex = bytes.HexEncode(raw)
+			crypto.Zeroize(raw.AsSlice())
+			.Ok(hex)
+		}
+		.Err(e) => .Err(CaptchaError.New(.RngFailed, e.ToString()))
+	}
+}
+
+fun ValidateSecret(secret: Slice[U8]) -> Unit ! CaptchaError {
+	if secret.Len() < MIN_SECRET_BYTES {
+		return .Err(CaptchaError.New(.InvalidKey, "HMAC secret must be at least 16 bytes"))
+	}
+	if secret.Len() > MAX_SECRET_BYTES {
+		return .Err(CaptchaError.New(.InvalidKey, "HMAC secret exceeds 4096-byte limit"))
+	}
+	.Ok(.())
+}
+
+fun ValidateCreateTimestamps(nowSec: I64, ttlSec: I64) -> I64 ! CaptchaError {
+	if nowSec < 0 {
+		return .Err(CaptchaError.New(.InvalidToken, "nowSec must be non-negative"))
+	}
+	if ttlSec <= 0 || ttlSec > MAX_TTL_SECONDS {
+		return .Err(CaptchaError.New(.InvalidToken, "ttlSec must be within 1..=86400 seconds"))
+	}
+	if nowSec > I64_MAX - ttlSec {
+		return .Err(CaptchaError.New(.InvalidToken, "expiresAt timestamp overflow"))
+	}
+	.Ok(nowSec + ttlSec)
+}
+
+fun ValidateSliderTolerance(tolerancePx: I64) -> Unit ! CaptchaError {
+	if tolerancePx <= 0 || tolerancePx > MAX_SLIDER_TOLERANCE_PX {
+		return .Err(CaptchaError.New(.InvalidToken, "tolerancePx must be within 1..=50 pixels"))
+	}
+	.Ok(.())
+}
+
+fun SignPayload(secret: Slice[U8], payload: String) -> String {
+	let payloadB64 = encoding.Base64UrlEncode(payload.Bytes())
+	let mac = ComputeTokenMac(secret, payloadB64)
+	let macB64 = encoding.Base64UrlEncode(mac.AsSlice())
+	crypto.Zeroize(mac.AsSlice())
+	"v1.${payloadB64}.${macB64}"
+}
+
+@Inline
+@NoGC
+fun B64UrlVal(c: U8) -> I64 {
+	if c >= b'A' && c <= b'Z' {
+		return (c - b'A') as I64
+	}
+	if c >= b'a' && c <= b'z' {
+		return (c - b'a') as I64 + 26
+	}
+	if c >= b'0' && c <= b'9' {
+		return (c - b'0') as I64 + 52
+	}
+	if c == b'-' {
+		return 62
+	}
+	if c == b'_' {
+		return 63
+	}
+	-1
+}
+
+/// Zero-allocation RFC 4648 Base64URL decoder into caller-provided `dst`.
+/// Returns decoded byte length (`>= 0`), or `-1` on invalid input or insufficient `dst`.
+@NoGC
+fun DecodeB64UrlInto(src: Slice[U8], dst: Slice[U8]) -> I64 {
+	var n = src.Len()
+	// Strip up to 2 trailing '=' padding characters when length is a multiple of 4.
+	if n > 0 && src[n - 1] == b'=' {
+		if n % 4 != 0 {
+			return -1
+		}
+		n -= 1
+		if n > 0 && src[n - 1] == b'=' {
+			n -= 1
+		}
+	}
+	let rem = n % 4
+	if rem == 1 {
+		return -1
+	}
+	let fullGroups = n / 4
+	let outLen = fullGroups * 3 + (if rem == 2 {
+		1
+	} else if rem == 3 {
+		2
+	} else {
+		0
+	})
+	if outLen > dst.Len() {
+		return -1
+	}
+	var si: I64 = 0
+	var di: I64 = 0
+	var g: I64 = 0
+	for g < fullGroups {
+		let v0 = B64UrlVal(src[si])
+		let v1 = B64UrlVal(src[si + 1])
+		let v2 = B64UrlVal(src[si + 2])
+		let v3 = B64UrlVal(src[si + 3])
+		if (v0 | v1 | v2 | v3) < 0 {
+			return -1
+		}
+		dst[di] = ((v0 << 2) | (v1 >> 4)) as U8
+		dst[di + 1] = (((v1 & 0x0F) << 4) | (v2 >> 2)) as U8
+		dst[di + 2] = (((v2 & 0x03) << 6) | v3) as U8
+		si += 4
+		di += 3
+		g += 1
+	}
+	if rem == 2 {
+		let v0 = B64UrlVal(src[si])
+		let v1 = B64UrlVal(src[si + 1])
+		if (v0 | v1) < 0 {
+			return -1
+		}
+		dst[di] = ((v0 << 2) | (v1 >> 4)) as U8
+	} else if rem == 3 {
+		let v0 = B64UrlVal(src[si])
+		let v1 = B64UrlVal(src[si + 1])
+		let v2 = B64UrlVal(src[si + 2])
+		if (v0 | v1 | v2) < 0 {
+			return -1
+		}
+		dst[di] = ((v0 << 2) | (v1 >> 4)) as U8
+		dst[di + 1] = (((v1 & 0x0F) << 4) | (v2 >> 2)) as U8
+	}
+	outLen
+}
+
+@NoGC
+fun HasControlCharsSlice(bs: Slice[U8], len: I64) -> Bool {
+	var i: I64 = 0
+	for i < len {
+		let b = bs[i]
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@Inline
+@NoGC
+fun KindCodeMatches(bs: Slice[U8], len: I64, kind: CaptchaKind) -> Bool {
+	if len != 3 {
+		return false
+	}
+	match kind {
+		.Text => bs[0] == b't' && bs[1] == b'x' && bs[2] == b't'
+		.Math => bs[0] == b'm' && bs[1] == b't' && bs[2] == b'h'
+		.Slider => bs[0] == b's' && bs[1] == b'l' && bs[2] == b'd'
+	}
+}

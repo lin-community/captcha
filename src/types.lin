@@ -1,0 +1,159 @@
+//! Captcha error, kind, secret key, and token data types.
+
+import std.crypto
+import std.rand
+
+/// Default challenge token time-to-live in seconds.
+pub const DEFAULT_TTL_SECONDS: I64 = 300
+
+/// Maximum permitted challenge token time-to-live in seconds (24 hours).
+pub const MAX_TTL_SECONDS: I64 = 86400
+
+/// Default maximum number of active nonces retained by `ReplayCache`.
+pub const MAX_REPLAY_ENTRIES: I64 = 4096
+
+/// Hard upper bound on `ReplayCache` capacity to prevent unbounded memory allocation.
+pub const MAX_REPLAY_CAPACITY: I64 = 65536
+
+/// Default horizontal tolerance window in pixels for slider puzzle verification.
+pub const DEFAULT_SLIDER_TOLERANCE_PX: I64 = 5
+
+/// Maximum permitted horizontal tolerance window in pixels for slider verification.
+pub const MAX_SLIDER_TOLERANCE_PX: I64 = 50
+
+/// Maximum permitted signed token string length in bytes.
+pub const MAX_TOKEN_BYTES: I64 = 1024
+
+/// Maximum permitted answer length in bytes.
+pub const MAX_ANSWER_BYTES: I64 = 64
+
+/// Maximum permitted slider horizontal offset in pixels.
+pub const MAX_SLIDER_TARGET_X: I64 = 4096
+
+/// Minimum permitted HMAC secret key length in bytes (128 bits).
+pub const MIN_SECRET_BYTES: I64 = 16
+
+/// Maximum permitted HMAC secret key length in bytes.
+pub const MAX_SECRET_BYTES: I64 = 4096
+
+const I64_MAX: I64 = 9223372036854775807
+
+/// Categorizes captcha generation and verification errors.
+pub enum CaptchaErrorKind {
+	InvalidKey
+	InvalidToken
+	InvalidSignature
+	Expired
+	ReplayDetected
+	WrongAnswer
+	EncodeFailed
+	RngFailed
+}
+
+def CaptchaErrorKind {
+	pub fun Name(self) -> String {
+		match self {
+			.InvalidKey => "InvalidKey"
+			.InvalidToken => "InvalidToken"
+			.InvalidSignature => "InvalidSignature"
+			.Expired => "Expired"
+			.ReplayDetected => "ReplayDetected"
+			.WrongAnswer => "WrongAnswer"
+			.EncodeFailed => "EncodeFailed"
+			.RngFailed => "RngFailed"
+		}
+	}
+}
+
+/// Structured error returned by captcha APIs.
+pub struct CaptchaError {
+	pub kind: CaptchaErrorKind
+	pub message: String
+}
+
+def CaptchaError {
+	pub fun New(kind: CaptchaErrorKind, message: String) -> CaptchaError {
+		CaptchaError{ kind: kind; message: message }
+	}
+
+	pub fun ToString(self) -> String {
+		"${self.kind.Name()}: ${self.message}"
+	}
+}
+
+/// Captcha challenge variant.
+pub enum CaptchaKind {
+	Text
+	Math
+	Slider
+}
+
+def CaptchaKind {
+	pub fun Code(self) -> String {
+		match self {
+			.Text => "txt"
+			.Math => "mth"
+			.Slider => "sld"
+		}
+	}
+}
+
+/// Owned HMAC-SHA256 secret key supporting explicit volatile zeroization.
+pub struct SecretKey {
+	bytes: List[U8]
+}
+
+def SecretKey {
+	/// Wraps a copy of `key` after validating length bounds (`16..=4096` bytes).
+	pub fun New(key: Slice[U8]) -> SecretKey ! CaptchaError {
+		try ValidateSecret(key)
+		let copy = List[U8].WithCapacity(key.Len())
+		copy.AppendSlice(key)
+		.Ok(SecretKey{ bytes: copy })
+	}
+
+	/// Generates a fresh 256-bit (32-byte) secret key from OS CSPRNG.
+	pub fun Generate() -> SecretKey ! CaptchaError {
+		let raw = match rand.Bytes(32) {
+			.Ok(b) => b
+			.Err(e) => return .Err(CaptchaError.New(.RngFailed, e.ToString()))
+		}
+		if raw.Len() != 32 {
+			crypto.Zeroize(raw.AsSlice())
+			return .Err(CaptchaError.New(.RngFailed, "OS CSPRNG returned unexpected key length"))
+		}
+		.Ok(SecretKey{ bytes: raw })
+	}
+
+	/// Returns a read-only slice view of the key bytes.
+	pub fun AsSlice(self) -> Slice[U8] {
+		self.bytes.AsSlice()
+	}
+
+	/// Returns the key length in bytes (`0` after `Zeroize()`).
+	pub fun Len(self) -> I64 {
+		self.bytes.Len()
+	}
+
+	/// Volatile-zeroizes the key material and empties the buffer.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.bytes.AsSlice())
+		self.bytes = []
+	}
+}
+
+/// Signed token string and its expiration Unix timestamp.
+pub struct CreatedToken {
+	pub token: String
+	pub expiresAt: I64
+}
+
+/// Decoded challenge token metadata (returned after MAC verification).
+pub struct ChallengeToken {
+	pub nonce: String
+	pub kind: CaptchaKind
+	pub issuedAt: I64
+	pub expiresAt: I64
+	pub tolerancePx: I64
+	pub digestHex: String
+}

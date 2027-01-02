@@ -17,6 +17,15 @@ Pure-Lin captcha library built on [`lin-community/draw2d`](https://github.com/li
   - Slider verification enforces the signed horizontal tolerance window (`|userX - targetX| <= tolerancePx`).
 - **Bounded Anti-Replay `ReplayCache`**: single-use nonce tracking with expired-entry purging and FIFO capacity eviction.
 
+## Installation
+
+```toml
+[dependencies]
+"lin-community/captcha" = "0.1.4"
+```
+
+Requires Lin `>=0.22.0`.
+
 ## Usage
 
 ```lin
@@ -32,12 +41,12 @@ captcha.VerifyText(secret.AsSlice(), challenge.token, userInput, verifySec, var 
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-rc.1` (`aarch64-macos`, `--opt speed --samples 5 --time 200ms`):
+Verified on `Lin 0.22.0` (`aarch64-macos`, `lin bench --opt speed --time 100ms --samples 3 .`):
 
-| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup |
-| --- | --- | --- | --- |
-| `BenchGenerateTextCaptcha` | `2.1 ms` (`823.2 KB / 72 allocs`) | **`1.1 ms`** (`351.9 KB / 65 allocs`) | **1.91x** |
-| `BenchVerifySliderToken` | `6.1 us` (`1.6 KB / 28 allocs`) | **`4.3 us`** (`470 B / 11 allocs`) | **1.42x** |
+| Benchmark | `0.1.4` Median | Memory / Allocs |
+| --- | ---: | ---: |
+| `BenchGenerateTextCaptcha` | `1.3 ms` | `351.8 KB / 59 allocs` |
+| `BenchVerifySliderToken` | `4.9 us` | `476 B / 11 allocs` |
 
 ## License
 
